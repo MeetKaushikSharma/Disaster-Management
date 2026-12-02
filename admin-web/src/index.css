@@ -397,28 +397,32 @@ p  { color: var(--grey-600); }
 }
 
 .severity-badge.low,
-.severity-badge.Low {
+.severity-badge.Low,
+.severity-badge.Advisory {
   background: rgba(100, 116, 139, 0.08);
   color: #64748B;
   border: 1px solid rgba(100, 116, 139, 0.2);
 }
 
 .severity-badge.medium,
-.severity-badge.Medium {
+.severity-badge.Medium,
+.severity-badge.Watch {
   background: rgba(245, 158, 11, 0.12);
   color: #B45309;
   border: 1px solid rgba(245, 158, 11, 0.28);
 }
 
 .severity-badge.high,
-.severity-badge.High {
+.severity-badge.High,
+.severity-badge.Warning {
   background: rgba(255, 107, 0, 0.12);
   color: #B45309;
   border: 1px solid rgba(255, 107, 0, 0.3);
 }
 
 .severity-badge.critical,
-.severity-badge.Critical {
+.severity-badge.Critical,
+.severity-badge.Emergency {
   background: rgba(217, 45, 32, 0.10);
   color: #B42318;
   border: 1px solid rgba(217, 45, 32, 0.24);

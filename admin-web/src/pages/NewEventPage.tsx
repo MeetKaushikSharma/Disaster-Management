@@ -1,18 +1,18 @@
 import { useState, useEffect, useMemo, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Info, MapPin, CheckCircle } from 'lucide-react';
-import { createEvent, triggerAlert, getGuides } from '../api/services';
+import { createEvent, getGuides } from '../api/services';
 import ZoneMap, { type ZoneData } from '../components/ZoneMap';
 import AdministrativeTargetSelect from '../components/AdministrativeTargetSelect';
 import type { DisasterType, Severity, ZoneType, SafetyGuide, EventStatus } from '../types';
 
 const DISASTER_TYPES: DisasterType[] = [
   'Flood', 'FlashFlood', 'HeavyRainfall', 'UrbanWaterlogging',
-  'Cyclone', 'Landslide', 'Heatwave', 'Coldwave',
+  'Storm', 'Cyclone', 'Landslide', 'Heatwave', 'Coldwave',
   'Earthquake', 'Fire', 'Tsunami', 'Drought', 'ChemicalSpill', 'Other',
 ];
 
-const SEVERITY_LEVELS: Severity[] = ['Low', 'Medium', 'High', 'Critical'];
+const SEVERITY_LEVELS: Severity[] = ['Low', 'Medium', 'High', 'Critical', 'Advisory', 'Watch', 'Warning', 'Emergency'];
 
 export default function NewEventPage() {
   const navigate = useNavigate();
@@ -28,6 +28,8 @@ export default function NewEventPage() {
   const [safetyGuideId, setSafetyGuideId] = useState('');
   const [zoneType, setZoneType] = useState<ZoneType>('radius');
   const [bufferRadiusKm, setBufferRadiusKm] = useState(5);
+  const [broadcastToAll, setBroadcastToAll] = useState(true);
+  const [notifyTelegram, setNotifyTelegram] = useState(false);
   const [expiresAt, setExpiresAt] = useState('');
   const [zoneData, setZoneData] = useState<ZoneData | null>(null);
 
@@ -59,6 +61,11 @@ export default function NewEventPage() {
     setError('');
     setDispatchInfo(null);
 
+    if (!title.trim()) {
+      setError('Please enter an event title in English.');
+      return;
+    }
+
     if (targetStates.length === 0) {
       setError('Please select at least one Target State.');
       return;
@@ -84,60 +91,86 @@ export default function NewEventPage() {
       return;
     }
 
+    // Normalize coordinates to prevent any out-of-bounds geo errors
+    let sanitizedCentre = zoneData.centre;
+    if (zoneType === 'radius' && zoneData.centre) {
+      const [rawLng, rawLat] = zoneData.centre.coordinates;
+      let lng = ((rawLng + 180) % 360 + 360) % 360 - 180;
+      if (rawLng === 180) lng = 180;
+      const lat = Math.max(-90, Math.min(90, rawLat));
+      sanitizedCentre = {
+        type: 'Point',
+        coordinates: [Number(lng.toFixed(6)), Number(lat.toFixed(6))],
+      };
+    }
+
+    let sanitizedPolygon = zoneData.polygon;
+    if (zoneType === 'polygon' && zoneData.polygon) {
+      sanitizedPolygon = {
+        type: 'Polygon',
+        coordinates: zoneData.polygon.coordinates.map((ring) =>
+          ring.map(([rawLng, rawLat]) => {
+            let lng = ((rawLng + 180) % 360 + 360) % 360 - 180;
+            if (rawLng === 180) lng = 180;
+            const lat = Math.max(-90, Math.min(90, rawLat));
+            return [Number(lng.toFixed(6)), Number(lat.toFixed(6))];
+          })
+        ),
+      };
+    }
+
     setLoading(true);
     try {
       const payload = {
-        title,
+        title: title.trim(),
         type,
         severity,
         targetStates,
         targetDistricts,
         state: targetStates[0] || 'Uttar Pradesh',
         district: targetDistricts[0] || 'Varanasi',
-        description,
+        description: description.trim(),
         translations: {
           hi: {
-            title: hindiTitle || undefined,
-            description: hindiDesc || undefined,
+            title: hindiTitle.trim() || undefined,
+            description: hindiDesc.trim() || undefined,
           },
         },
         safetyGuideId: safetyGuideId || undefined,
         zoneType,
         bufferRadiusKm,
+        broadcastToAll,
+        notifyTelegram,
         status: actionStatus,
         expiresAt: expiresAt || undefined,
-        ...(zoneType === 'polygon' && { polygon: zoneData.polygon }),
-        ...(zoneType === 'radius' && { centre: zoneData.centre, radiusKm: zoneData.radiusKm }),
+        ...(zoneType === 'polygon' && { polygon: sanitizedPolygon }),
+        ...(zoneType === 'radius' && { centre: sanitizedCentre, radiusKm: zoneData.radiusKm }),
       };
 
       const { data: eventData } = await createEvent(payload as any);
       const eventId = eventData.event._id;
+      const dispatchResult = eventData.dispatchResult;
 
-      if (actionStatus === 'published' || actionStatus === 'active') {
-        try {
-          const { data: triggerData } = await triggerAlert(eventId);
-          setDispatchInfo({
-            eventId,
-            status: actionStatus,
-            usersTargeted: triggerData.usersTargeted,
-            alertsSent: triggerData.alertsSent,
-          });
-        } catch {
-          // Even if trigger fails, event is created
-        }
-      } else {
-        setDispatchInfo({
-          eventId,
-          status: actionStatus,
-          usersTargeted: 0,
-          alertsSent: 0,
-        });
-      }
+      setDispatchInfo({
+        eventId,
+        status: actionStatus,
+        usersTargeted: dispatchResult?.usersTargeted ?? 0,
+        alertsSent: dispatchResult?.alertsSent ?? 0,
+      });
 
-      setTimeout(() => navigate('/events'), 2500);
+      setTimeout(() => navigate('/events'), 2200);
     } catch (err: any) {
-      const msgs = err.response?.data?.errors?.map((e: any) => e.message).join(', ');
-      setError(msgs || err.response?.data?.message || 'Failed to create event');
+      const data = err.response?.data;
+      let errorMsg = 'Failed to create event';
+      if (Array.isArray(data?.errors) && data.errors.length > 0) {
+        errorMsg = data.errors.map((e: any) => (typeof e === 'string' ? e : e.message || e.msg || String(e))).join('. ');
+      } else if (data?.message) {
+        errorMsg = data.message;
+      }
+      if (errorMsg.includes("Can't extract geo keys") || errorMsg.includes('out of bounds')) {
+        errorMsg = 'Geographical coordinates are out of bounds. Please redraw the disaster zone inside map boundaries.';
+      }
+      setError(errorMsg);
     } finally {
       setLoading(false);
     }
@@ -328,6 +361,24 @@ export default function NewEventPage() {
                         />
                       </div>
                     </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={broadcastToAll}
+                          onChange={(e) => setBroadcastToAll(e.target.checked)}
+                        />
+                        <span><strong>Push to every registered device</strong> (global app broadcast + geo-zone display)</span>
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={notifyTelegram}
+                          onChange={(e) => setNotifyTelegram(e.target.checked)}
+                        />
+                        <span>Mirror alert notice to Admin Telegram Bot</span>
+                      </label>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -341,14 +392,14 @@ export default function NewEventPage() {
                   </div>
                 </div>
                 <div className="new-event-severity-list">
-                  {SEVERITY_LEVELS.map((s) => (
+                  {(['Low', 'Medium', 'High', 'Critical'] as Severity[]).map((s) => (
                     <div key={s} className="new-event-severity-row">
                       <span className={`severity-badge ${s}`} style={{ minWidth: 74 }}>{s}</span>
                       <span className="new-event-severity-text">
-                        {s === 'Low' && 'Silent notification, default sound'}
-                        {s === 'Medium' && 'High-priority, medium buzzer'}
-                        {s === 'High' && 'Max priority, loud buzzer'}
-                        {s === 'Critical' && 'Full-screen intent, overrides silent mode'}
+                        {s === 'Low' && 'Advisory — Silent notification, default sound'}
+                        {s === 'Medium' && 'Watch — High-priority notification'}
+                        {s === 'High' && 'Warning — Max priority, loud siren buzzer'}
+                        {s === 'Critical' && 'Emergency — Full-screen modal + continuous buzzer'}
                       </span>
                     </div>
                   ))}
@@ -385,7 +436,12 @@ export default function NewEventPage() {
               </div>
 
               <div className="new-event-map-meta">Alert Coverage Area</div>
-              <ZoneMap zoneType={zoneType} onZoneChange={setZoneData} />
+              <ZoneMap
+                zoneType={zoneType}
+                onZoneChange={setZoneData}
+                focusDistrict={targetDistricts[0]}
+                focusState={targetStates[0]}
+              />
 
               {zoneData && (
                 <div className="alert alert-success new-event-zone-summary" aria-live="polite">

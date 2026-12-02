@@ -28,6 +28,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   int _offlineGuideCount = 0;
 
   static const List<Map<String, String>> _districts = [
+    {'code': 'Delhi', 'name': 'Delhi (Yamuna Basin, Delhi-NCR)'},
+    {'code': 'Noida', 'name': 'Noida (Yamuna/Hindon, UP)'},
+    {'code': 'Ghaziabad', 'name': 'Ghaziabad (Hindon Basin, UP)'},
+    {'code': 'Faridabad', 'name': 'Faridabad (Yamuna Basin, HR)'},
+    {'code': 'Gurugram', 'name': 'Gurugram (Sahibi Basin, HR)'},
+    {'code': 'Gautam Buddha Nagar', 'name': 'Gautam Buddha Nagar (UP)'},
     {'code': 'Varanasi', 'name': 'Varanasi (Ganga Basin, UP)'},
     {'code': 'Gorakhpur', 'name': 'Gorakhpur (Rapti Basin, UP)'},
     {'code': 'Prayagraj', 'name': 'Prayagraj (Sangam Basin, UP)'},

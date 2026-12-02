@@ -23,8 +23,8 @@ export const getEvents = (params?: { status?: string; district?: string; page?: 
 export const getEvent = (id: string) =>
   api.get<{ success: boolean; event: DisasterEvent }>(`/events/${id}`);
 
-export const createEvent = (data: Partial<DisasterEvent>) =>
-  api.post<{ success: boolean; event: DisasterEvent }>('/events', data);
+export const createEvent = (data: Partial<DisasterEvent> & { notifyTelegram?: boolean }) =>
+  api.post<{ success: boolean; event: DisasterEvent; dispatchResult?: { usersTargeted: number; alertsSent: number; duplicatesSkipped: number } }>('/events', data);
 
 export const updateEvent = (id: string, data: Partial<DisasterEvent>) =>
   api.put<{ success: boolean; event: DisasterEvent }>(`/events/${id}`, data);
@@ -61,10 +61,14 @@ export const promoteAiAlert = (id: string, data: {
   hindiTitle?: string;
   hindiDescription?: string;
   radiusKm?: number;
+  broadcastToAll?: boolean;
 }) =>
   api.post<{ success: boolean; message: string; event: DisasterEvent; aiAlert: AiAlert }>(
     `/ai-alerts/${id}/promote`, data
   );
+
+export const triggerAiScan = (surgeDistrict?: string) =>
+  api.post<{ success: boolean; message: string }>('/ai-alerts/scan', surgeDistrict ? { surgeDistrict } : {});
 
 export const dismissAiAlert = (id: string, notes?: string) =>
   api.patch<{ success: boolean; message: string; aiAlert: AiAlert }>(

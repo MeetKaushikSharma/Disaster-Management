@@ -32,19 +32,35 @@ class XGBNowcaster:
 
     def _load_saved_models(self):
         """Loads any pre-trained models from the trained_models directory."""
+        known_targets = ("rainfall_mm", "temperature_c", "wind_speed_kmh", "river_level_m")
         pattern = os.path.join(MODELS_DIR, "xgb_*.joblib")
         for fpath in glob.glob(pattern):
             try:
-                base = os.path.basename(fpath).replace("xgb_", "").replace(".joblib", "")
-                parts = base.split("_")
-                target = "_".join(parts[-2:])  # e.g., rainfall_mm
-                district_key = "_".join(parts[:-2])
                 payload = joblib.load(fpath)
+                target = payload.get("target")
+                district_name = payload.get("district")
+                if target and district_name:
+                    district_key = district_name.lower().replace(" ", "_")
+                else:
+                    base = os.path.basename(fpath).replace("xgb_", "").replace(".joblib", "")
+                    matched_target = next((t for t in known_targets if base.endswith(f"_{t}")), None)
+                    if matched_target:
+                        target = matched_target
+                        district_key = base[: -(len(matched_target) + 1)]
+                    else:
+                        parts = base.split("_")
+                        target = "_".join(parts[-2:])
+                        district_key = "_".join(parts[:-2])
+
                 if district_key not in self.models:
                     self.models[district_key] = {}
                     self.feature_cols[district_key] = payload.get("features", [])
+                if district_key not in self.model_metrics:
+                    self.model_metrics[district_key] = {}
 
                 self.models[district_key][target] = payload.get("model")
+                if "mae" in payload:
+                    self.model_metrics[district_key][f"{target}_mae"] = float(payload["mae"])
             except Exception as e:
                 print(f"[XGBNowcaster] Could not load model from {fpath}: {e}")
 

@@ -38,6 +38,7 @@ import {
 import {
   getHeatmapGrid,
   getPredictionsForecast,
+  triggerAiScan,
 } from '../api/services';
 import type { HeatmapGridPoint, DistrictForecast } from '../types';
 import './HeatMapPage.css';
@@ -563,6 +564,7 @@ export const HeatMapPage: React.FC = () => {
               void (async () => {
                 setSyncStatus('syncing');
                 setActiveHorizon('now');
+                await triggerAiScan().catch(() => {});
                 const synced = await fetchForecasts();
                 setLastRefreshed(new Date());
                 setSyncStatus(synced ? 'synced' : 'error');

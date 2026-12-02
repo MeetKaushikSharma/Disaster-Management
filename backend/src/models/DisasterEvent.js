@@ -25,6 +25,7 @@ const DISASTER_TYPES = [
   'FlashFlood',
   'HeavyRainfall',
   'UrbanWaterlogging',
+  'Storm',
   'Earthquake',
   'Cyclone',
   'Landslide',
@@ -49,6 +50,22 @@ const EVENT_STATUSES = [
   'cancelled',
 ];
 
+// ── Helper functions for coordinate normalization ───────────────────────────
+function normalizeLng(lng) {
+  const n = Number(lng);
+  if (isNaN(n)) return 0;
+  if (n === 180) return 180;
+  let wrapped = (n + 180) % 360;
+  if (wrapped < 0) wrapped += 360;
+  return Number((wrapped - 180).toFixed(6));
+}
+
+function clampLat(lat) {
+  const n = Number(lat);
+  if (isNaN(n)) return 0;
+  return Number(Math.max(-90, Math.min(90, n)).toFixed(6));
+}
+
 // ── Sub-schema: GeoJSON Point (centre for radius-type zones) ──────────────────
 const pointSchema = new mongoose.Schema(
   {
@@ -56,8 +73,16 @@ const pointSchema = new mongoose.Schema(
     coordinates: {
       type: [Number], // [longitude, latitude]
       validate: {
-        validator: (v) => v.length === 2,
-        message: 'coordinates must be [longitude, latitude]',
+        validator: (v) =>
+          Array.isArray(v) &&
+          v.length === 2 &&
+          !isNaN(v[0]) &&
+          !isNaN(v[1]) &&
+          v[0] >= -180 &&
+          v[0] <= 180 &&
+          v[1] >= -90 &&
+          v[1] <= 90,
+        message: 'coordinates must be [longitude (-180 to 180), latitude (-90 to 90)]',
       },
     },
   },
@@ -165,6 +190,19 @@ const disasterEventSchema = new mongoose.Schema(
       max: 100,
     },
 
+    // When true, circulate alert push to every registered device (global broadcast)
+    broadcastToAll: {
+      type: Boolean,
+      default: false,
+    },
+
+    // Origin of event creation
+    source: {
+      type: String,
+      enum: ['admin', 'ai_promotion', 'telegram_hitl'],
+      default: 'admin',
+    },
+
     // ── Linked resources ──────────────────────────────────────────────────────
     safetyGuideId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -217,7 +255,7 @@ const disasterEventSchema = new mongoose.Schema(
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'AdminUser',
-      required: true,
+      required: false,
     },
 
     // ── OASIS CAP 1.2 Standards Metadata ─────────────────────────────────────
@@ -281,12 +319,37 @@ disasterEventSchema.pre('validate', function (next) {
     if (!this.polygon || !this.polygon.coordinates) {
       return next(new Error('polygon.coordinates are required when zoneType is "polygon"'));
     }
+    // Normalize polygon coordinates within valid geo bounds [-180, 180] and [-90, 90]
+    if (Array.isArray(this.polygon.coordinates)) {
+      this.polygon.coordinates = this.polygon.coordinates.map((ring) => {
+        if (!Array.isArray(ring)) return ring;
+        const cleanRing = ring.map(([lng, lat]) => [
+          normalizeLng(lng),
+          clampLat(lat),
+        ]);
+        if (cleanRing.length >= 3) {
+          const first = cleanRing[0];
+          const last = cleanRing[cleanRing.length - 1];
+          if (first[0] !== last[0] || first[1] !== last[1]) {
+            cleanRing.push([first[0], first[1]]);
+          }
+        }
+        return cleanRing;
+      });
+    }
   } else if (this.zoneType === 'radius') {
     if (!this.centre || !this.centre.coordinates) {
       return next(new Error('centre.coordinates are required when zoneType is "radius"'));
     }
     if (this.radiusKm == null) {
       return next(new Error('radiusKm is required when zoneType is "radius"'));
+    }
+    // Normalize center coordinates within valid geo bounds [-180, 180] and [-90, 90]
+    if (Array.isArray(this.centre.coordinates) && this.centre.coordinates.length === 2) {
+      this.centre.coordinates = [
+        normalizeLng(this.centre.coordinates[0]),
+        clampLat(this.centre.coordinates[1]),
+      ];
     }
   }
   next();

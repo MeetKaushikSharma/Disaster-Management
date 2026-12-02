@@ -23,24 +23,45 @@ const DisasterEvent = require('../models/DisasterEvent');
 const initFirebase = require('../config/firebase');
 
 // ── Severity → notification priority / channel mapping ────────────────────────
-const SEVERITY_CONFIG = {
-  Low: { androidPriority: 'normal', sound: 'default', ttl: 86400 },
-  Medium: { androidPriority: 'high', sound: 'default', ttl: 43200 },
-  High: { androidPriority: 'high', sound: 'emergency_buzzer', ttl: 21600 },
-  Critical: { androidPriority: 'high', sound: 'emergency_buzzer', ttl: 10800 },
+const SEVERITY_RANK = {
+  Low: 0,
+  Advisory: 0,
+  Medium: 1,
+  Watch: 1,
+  High: 2,
+  Warning: 2,
+  Critical: 3,
+  Emergency: 3,
 };
 
+const SEVERITY_CONFIG = {
+  Low:       { androidPriority: 'normal', sound: 'default',          ttl: 86400, channelId: 'disaster_low_v2',      isMax: false },
+  Advisory:  { androidPriority: 'normal', sound: 'default',          ttl: 86400, channelId: 'disaster_low_v2',      isMax: false },
+  Medium:    { androidPriority: 'high',   sound: 'default',          ttl: 43200, channelId: 'disaster_medium_v2',   isMax: false },
+  Watch:     { androidPriority: 'high',   sound: 'default',          ttl: 43200, channelId: 'disaster_medium_v2',   isMax: false },
+  High:      { androidPriority: 'high',   sound: 'emergency_buzzer', ttl: 21600, channelId: 'disaster_high_v2',     isMax: false },
+  Warning:   { androidPriority: 'high',   sound: 'emergency_buzzer', ttl: 21600, channelId: 'disaster_high_v2',     isMax: false },
+  Critical:  { androidPriority: 'high',   sound: 'emergency_buzzer', ttl: 10800, channelId: 'disaster_critical_v2', isMax: true },
+  Emergency: { androidPriority: 'high',   sound: 'emergency_buzzer', ttl: 10800, channelId: 'disaster_critical_v2', isMax: true },
+};
+
+const ALL_DEVICES_TOPIC = 'all_devices';
+
 /**
- * Fetch ALL users with a valid FCM token and known location.
- * For large deployments, paginate this — here we fetch all (free-tier safe for <50k users).
+ * Fetch ALL users with a valid FCM token.
+ * When requireLocation is false (broadcast mode), includes devices without GPS coordinates.
  */
-const fetchEligibleUsers = () =>
-  User.find({
+const fetchEligibleUsers = ({ requireLocation = true } = {}) => {
+  const query = {
     isActive: true,
     notificationsEnabled: true,
     fcmToken: { $exists: true, $ne: null },
-    'lastKnownLocation.coordinates': { $exists: true, $ne: [] },
-  }).lean();
+  };
+  if (requireLocation) {
+    query['lastKnownLocation.coordinates'] = { $exists: true, $ne: [] };
+  }
+  return User.find(query).lean();
+};
 
 /**
  * Build the Turf feature representing the event zone + buffer.
@@ -70,85 +91,95 @@ const buildZoneFeature = (event) => {
 
 /**
  * Returns true if the user's last known location falls inside the zone feature.
- * Filters out users whose alertThreshold is above the event severity.
  */
-const SEVERITY_ORDER = ['Low', 'Medium', 'High', 'Critical'];
-
 const userIsInZone = (user, zoneFeature) => {
-  const [lng, lat] = user.lastKnownLocation.coordinates;
-  if (!lng || !lat) return false;
+  const coords = user.lastKnownLocation?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return false;
+  const [lng, lat] = coords;
+  if (lng == null || lat == null) return false;
   const pt = point([lng, lat]);
   return booleanPointInPolygon(pt, zoneFeature);
 };
 
 const severityMeetsThreshold = (eventSeverity, userThreshold) => {
-  return (
-    SEVERITY_ORDER.indexOf(eventSeverity) >= SEVERITY_ORDER.indexOf(userThreshold || 'Low')
-  );
+  const evRank = SEVERITY_RANK[eventSeverity] ?? 2;
+  const userRank = SEVERITY_RANK[userThreshold || 'Low'] ?? 0;
+  return evRank >= userRank;
 };
 
 /**
- * Build the FCM message payload for a given user + event.
+ * Build the FCM message payload for a given target (device token or topic) + event.
  */
-const buildFcmPayload = (user, event) => {
-  const cfg = SEVERITY_CONFIG[event.severity] || SEVERITY_CONFIG.Low;
+const buildFcmPayload = (target, event, language = 'en') => {
+  const cfg = SEVERITY_CONFIG[event.severity] || SEVERITY_CONFIG.High;
 
-  return {
-    token: user.fcmToken,
+  const message = {
     notification: {
       title: `[${event.severity}] ${event.title}`,
       body: event.description || `${event.type} alert in your area. Stay safe.`,
     },
     data: {
       eventId: String(event._id),
-      type: event.type,
-      severity: event.severity,
+      type: String(event.type || 'Other'),
+      severity: String(event.severity || 'High'),
       safetyGuideId: event.safetyGuideId ? String(event.safetyGuideId) : '',
-      language: user.preferredLanguage || 'en',
+      language,
       sound: cfg.sound,
       isRetraction: 'false',
+      broadcastToAll: event.broadcastToAll ? 'true' : 'false',
     },
     android: {
       priority: cfg.androidPriority,
       ttl: cfg.ttl * 1000, // FCM expects milliseconds
       notification: {
-        channelId: `disaster_${event.severity.toLowerCase()}_v2`,
+        channelId: cfg.channelId,
         sound: cfg.sound,
-        priority: event.severity === 'Critical' ? 'max' : 'high',
+        priority: cfg.isMax ? 'max' : 'high',
         defaultVibrateTimings: false,
-        vibrateTimingsMillis: event.severity === 'Critical'
+        vibrateTimingsMillis: cfg.isMax
           ? [0, 500, 200, 500, 200, 500]
           : [0, 300, 100, 300],
       },
     },
     apns: {
-      headers: { 'apns-priority': event.severity === 'Critical' ? '10' : '5' },
+      headers: { 'apns-priority': cfg.isMax ? '10' : '5' },
       payload: {
         aps: {
           sound: cfg.sound + '.caf',
           'content-available': 1,
-          'interruption-level':
-            event.severity === 'Critical' ? 'critical' : 'time-sensitive',
+          'interruption-level': cfg.isMax ? 'critical' : 'time-sensitive',
         },
       },
     },
   };
+
+  if (target.topic) {
+    message.topic = target.topic;
+  } else {
+    message.token = target.token;
+  }
+  return message;
 };
 
 /**
  * Send FCM messages in batches of 500.
- * Returns { sent, failed } counts.
+ * Returns { sent, failed, outcomes } where outcomes aligns 1:1 with messages.
  */
 const sendFcmBatch = async (messages) => {
   const admin = initFirebase();
   if (!admin) {
     console.warn('[AlertService] Firebase not initialised — skipping FCM sends');
-    return { sent: 0, failed: messages.length };
+    return {
+      sent: 0,
+      failed: messages.length,
+      outcomes: messages.map(() => ({ success: false, error: 'Firebase not initialised' })),
+    };
   }
 
   const messaging = admin.messaging();
   let sent = 0;
   let failed = 0;
+  const outcomes = [];
 
   for (let i = 0; i < messages.length; i += 500) {
     const batch = messages.slice(i, i + 500);
@@ -157,47 +188,91 @@ const sendFcmBatch = async (messages) => {
       sent += response.successCount;
       failed += response.failureCount;
 
-      // Log failed tokens for housekeeping
       response.responses.forEach((r, idx) => {
-        if (!r.success) {
+        if (r.success) {
+          outcomes.push({ success: true, messageId: r.messageId });
+        } else {
+          const errCode = r.error?.code || r.error?.message || 'unknown';
           console.warn(
-            `[FCM] Failed for token [${batch[idx].token?.slice(0, 20)}…]: ${r.error?.code}`
+            `[FCM] Failed for token [${batch[idx].token?.slice(0, 20)}…]: ${errCode}`
           );
+          outcomes.push({ success: false, error: String(errCode) });
         }
       });
     } catch (err) {
       console.error('[FCM] Batch send error:', err.message);
       failed += batch.length;
+      batch.forEach(() => outcomes.push({ success: false, error: err.message }));
     }
   }
 
-  return { sent, failed };
+  return { sent, failed, outcomes };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main export: dispatchAlerts
 // ─────────────────────────────────────────────────────────────────────────────
 const dispatchAlerts = async (event) => {
-  const result = { usersTargeted: 0, alertsSent: 0, duplicatesSkipped: 0, failed: 0 };
+  const result = {
+    usersTargeted: 0,
+    alertsSent: 0,
+    duplicatesSkipped: 0,
+    failed: 0,
+    topicBroadcastSent: false,
+  };
 
-  const zoneFeature = buildZoneFeature(event);
-  if (!zoneFeature) throw new Error('Could not build zone feature for event');
+  const isGlobalBroadcast =
+    Boolean(event.broadcastToAll) ||
+    (Array.isArray(event.targetDistricts) && event.targetDistricts.includes('All'));
 
-  const users = await fetchEligibleUsers();
-
-  const targeted = users.filter(
-    (u) =>
-      userIsInZone(u, zoneFeature) &&
-      severityMeetsThreshold(event.severity, u.alertThreshold)
-  );
+  let targeted = [];
+  if (isGlobalBroadcast) {
+    const users = await fetchEligibleUsers({ requireLocation: false });
+    targeted = users.filter((u) => severityMeetsThreshold(event.severity, u.alertThreshold));
+  } else {
+    const zoneFeature = buildZoneFeature(event);
+    if (!zoneFeature) throw new Error('Could not build zone feature for event');
+    const users = await fetchEligibleUsers({ requireLocation: true });
+    targeted = users.filter(
+      (u) =>
+        userIsInZone(u, zoneFeature) &&
+        severityMeetsThreshold(event.severity, u.alertThreshold)
+    );
+  }
 
   result.usersTargeted = targeted.length;
-  if (targeted.length === 0) return result;
 
-  // ── Deduplication: skip users already alerted for this event ────────────────
+  // ── Topic broadcast for global alerts (reaches every subscribed device) ─────
+  if (isGlobalBroadcast) {
+    const admin = initFirebase();
+    if (admin) {
+      try {
+        const topicPayload = buildFcmPayload({ topic: ALL_DEVICES_TOPIC }, event, 'en');
+        await admin.messaging().send(topicPayload);
+        result.topicBroadcastSent = true;
+      } catch (err) {
+        console.warn(`[AlertService] Topic broadcast (${ALL_DEVICES_TOPIC}) failed:`, err.message);
+      }
+    }
+  }
+
+  if (targeted.length === 0) {
+    if (result.topicBroadcastSent) {
+      await DisasterEvent.findByIdAndUpdate(event._id, {
+        $inc: { alertsSentCount: 1 },
+        $set: { lastAlertSentAt: new Date() },
+      });
+      result.alertsSent = 1;
+    }
+    return result;
+  }
+
+  // ── Deduplication: skip users already successfully alerted for this event ───
   const existingKeys = new Set(
     (
-      await AlertLog.find({ eventId: event._id }).select('deduplicationKey').lean()
+      await AlertLog.find({ eventId: event._id, deliveryStatus: 'sent' })
+        .select('deduplicationKey')
+        .lean()
     ).map((l) => l.deduplicationKey)
   );
 
@@ -209,34 +284,47 @@ const dispatchAlerts = async (event) => {
   if (fresh.length === 0) return result;
 
   // ── Build FCM payloads ────────────────────────────────────────────────────
-  const messages = fresh.map((u) => buildFcmPayload(u, event));
+  const messages = fresh.map((u) =>
+    buildFcmPayload({ token: u.fcmToken }, event, u.preferredLanguage || 'en')
+  );
 
   // ── Send FCM ──────────────────────────────────────────────────────────────
-  const { sent, failed } = await sendFcmBatch(messages);
-  result.alertsSent = sent;
+  const { sent, failed, outcomes } = await sendFcmBatch(messages);
+  result.alertsSent = sent + (result.topicBroadcastSent ? 1 : 0);
   result.failed = failed;
 
-  // ── Persist AlertLog documents ────────────────────────────────────────────
-  const logDocs = fresh.map((u, idx) => ({
-    eventId: event._id,
-    userId: u._id,
-    deduplicationKey: `${event._id}:${u._id}`,
-    deliveryStatus: 'sent',
-    severityAtSend: event.severity,
-    userLocationAtSend: u.lastKnownLocation.coordinates,
-    payloadSnapshot: messages[idx]?.data,
-  }));
+  // ── Persist AlertLog documents only for successful deliveries (or upsert failures) ──
+  const sentDocs = [];
+  for (let idx = 0; idx < fresh.length; idx++) {
+    const u = fresh[idx];
+    const outcome = outcomes[idx] || { success: false };
+    if (outcome.success) {
+      sentDocs.push({
+        eventId: event._id,
+        userId: u._id,
+        deduplicationKey: `${event._id}:${u._id}`,
+        deliveryStatus: 'sent',
+        fcmMessageId: outcome.messageId,
+        severityAtSend: event.severity,
+        userLocationAtSend: u.lastKnownLocation?.coordinates || [],
+        payloadSnapshot: messages[idx]?.data,
+      });
+    }
+  }
 
-  // insertMany with ordered:false skips duplicate key errors gracefully
-  await AlertLog.insertMany(logDocs, { ordered: false }).catch((err) => {
-    if (err.code !== 11000) throw err; // re-throw non-duplicate errors
-  });
+  if (sentDocs.length > 0) {
+    await AlertLog.insertMany(sentDocs, { ordered: false }).catch((err) => {
+      if (err.code !== 11000) throw err;
+    });
+  }
 
   // Update event stats
-  await DisasterEvent.findByIdAndUpdate(event._id, {
-    $inc: { alertsSentCount: sent },
-    $set: { lastAlertSentAt: new Date() },
-  });
+  if (result.alertsSent > 0) {
+    await DisasterEvent.findByIdAndUpdate(event._id, {
+      $inc: { alertsSentCount: result.alertsSent },
+      $set: { lastAlertSentAt: new Date() },
+    });
+  }
 
   return result;
 };
@@ -247,6 +335,26 @@ const dispatchAlerts = async (event) => {
 const sendRetractionNotification = async (event) => {
   const admin = initFirebase();
   if (!admin) return;
+
+  if (event.broadcastToAll || (Array.isArray(event.targetDistricts) && event.targetDistricts.includes('All'))) {
+    try {
+      await admin.messaging().send({
+        topic: ALL_DEVICES_TOPIC,
+        notification: {
+          title: '⚠️ Alert Retracted',
+          body: event.correctionMessage || 'A previous disaster alert has been cancelled.',
+        },
+        data: {
+          eventId: String(event._id),
+          isRetraction: 'true',
+          correctionMessage: event.correctionMessage || '',
+        },
+        android: { priority: 'high' },
+      });
+    } catch (err) {
+      console.warn('[AlertService] Topic retraction failed:', err.message);
+    }
+  }
 
   // Find all users who were previously alerted for this event
   const logs = await AlertLog.find({ eventId: event._id, isRetraction: false })

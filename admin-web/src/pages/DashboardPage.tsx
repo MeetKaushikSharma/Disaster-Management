@@ -5,7 +5,12 @@ import { getEvents, getLogs, getLogStats } from '../api/services';
 import type { DisasterEvent, AlertStats } from '../types';
 import { format } from 'date-fns';
 
-const severityOrder = ['Low', 'Medium', 'High', 'Critical'] as const;
+const severityBuckets = [
+  { severity: 'Low', aliases: ['Low', 'Advisory'] },
+  { severity: 'Medium', aliases: ['Medium', 'Watch'] },
+  { severity: 'High', aliases: ['High', 'Warning'] },
+  { severity: 'Critical', aliases: ['Critical', 'Emergency'] },
+] as const;
 
 export default function DashboardPage() {
   const [events, setEvents] = useState<DisasterEvent[]>([]);
@@ -31,14 +36,18 @@ export default function DashboardPage() {
   const failCount = stats?.delivery.failed ?? 0;
   const pendingCount = stats?.delivery.pending ?? 0;
   const last24h = stats?.last24hAlerts ?? 0;
-  const critCount = stats?.bySeverity.find((s) => s._id === 'Critical')?.count ?? 0;
+  const critCount =
+    (stats?.bySeverity.find((s) => s._id === 'Critical')?.count ?? 0) +
+    (stats?.bySeverity.find((s) => s._id === 'Emergency')?.count ?? 0);
 
   const severityRows = useMemo(() => {
-    const rows = severityOrder.map((severity) => {
-      const match = stats?.bySeverity.find((item) => item._id === severity);
+    const rows = severityBuckets.map(({ severity, aliases }) => {
+      const value = (stats?.bySeverity || [])
+        .filter((item) => (aliases as readonly string[]).includes(item._id))
+        .reduce((acc, item) => acc + (item.count ?? 0), 0);
       return {
         severity,
-        value: match?.count ?? 0,
+        value,
       };
     });
 

@@ -170,24 +170,14 @@ class FeatureEngineer:
         daily_wind: Optional[List[float]] = None,
         district: str = "Unknown",
         discharge_scale: float = 10.0,
+        base_river_level: float = 0.0,
     ) -> List[Dict[str, Any]]:
         """
         Converts Open-Meteo daily forecast arrays into the standard readings
         format accepted by raw_to_dataframe() and create_training_pairs().
 
-        The river_level_m is approximated by dividing GloFAS discharge (m³/s)
-        by a district-specific scale factor (default 10.0) to produce a proxy
-        gauge height compatible with the ML feature space.
-
-        Args:
-            daily_precip    : Daily precipitation sums in mm (Open-Meteo)
-            daily_discharge : Daily GloFAS median discharge in m³/s (Open-Meteo)
-            daily_temp      : Daily max temperature in °C (optional)
-            daily_wind      : Daily max wind speed in km/h (optional)
-            district        : District name label for the records
-            discharge_scale : Divisor to convert m³/s to approximate gauge height
-        Returns:
-            List of reading dicts compatible with raw_to_dataframe()
+        The river_level_m is approximated by adding GloFAS discharge (m³/s)
+        divided by `discharge_scale` to `base_river_level` (AMSL meters).
         """
         n = max(len(daily_precip or []), len(daily_discharge or []))
         if n == 0:
@@ -208,24 +198,20 @@ class FeatureEngineer:
                 "rainfall_mm": max(0.0, rain),
                 "temperature_c": temp,
                 "wind_speed_kmh": max(0.0, wind),
-                # River level proxy: GloFAS discharge scaled to approximate gauge meters
-                "river_level_m": max(0.0, discharge / discharge_scale),
+                "river_level_m": round(max(0.0, base_river_level + (discharge / discharge_scale)), 2),
             })
         return records
 
     def open_meteo_telemetry_to_readings(
-        self, telemetry: Dict[str, Any], discharge_scale: float = 10.0
+        self,
+        telemetry: Dict[str, Any],
+        discharge_scale: float = 10.0,
+        base_river_level: float = 0.0,
     ) -> List[Dict[str, Any]]:
         """
         Convenience wrapper that extracts Open-Meteo daily arrays from a
         telemetry dict (as returned by OpenMeteoIngestor.get_district_telemetry)
         and converts them into the standard readings list for ML ingestion.
-
-        Args:
-            telemetry     : Dict returned by OpenMeteoIngestor.get_district_telemetry()
-            discharge_scale: Divisor to convert m³/s to approximate gauge height
-        Returns:
-            List of reading dicts compatible with raw_to_dataframe()
         """
         return self.open_meteo_to_readings(
             daily_precip=telemetry.get("daily_precip_mm", []),
@@ -234,4 +220,5 @@ class FeatureEngineer:
             daily_wind=telemetry.get("daily_wind_max_kmh"),
             district=telemetry.get("district", "Unknown"),
             discharge_scale=discharge_scale,
+            base_river_level=base_river_level,
         )

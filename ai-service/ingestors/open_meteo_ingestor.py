@@ -89,7 +89,7 @@ class OpenMeteoIngestor:
         self.session = _get_om_session()
 
     def fetch_atmospheric_forecast(
-        self, lat: float, lon: float, forecast_days: int = 7
+        self, lat: float, lon: float, forecast_days: int = 7, past_days: int = 0
     ) -> Dict[str, Any]:
         """
         Fetches hourly + daily atmospheric forecast from ECMWF/GFS via Open-Meteo.
@@ -118,6 +118,8 @@ class OpenMeteoIngestor:
             "timezone": "Asia/Kolkata",
             "forecast_days": forecast_days,
         }
+        if past_days > 0:
+            params["past_days"] = past_days
         try:
             resp = self.session.get(OPEN_METEO_FORECAST_URL, params=params, timeout=self.timeout)
             resp.raise_for_status()
@@ -127,7 +129,7 @@ class OpenMeteoIngestor:
             return {}
 
     def fetch_flood_forecast(
-        self, lat: float, lon: float, forecast_days: int = 7
+        self, lat: float, lon: float, forecast_days: int = 7, past_days: int = 0
     ) -> Dict[str, Any]:
         """
         Fetches GloFAS river discharge forecast from Open-Meteo Flood API.
@@ -141,6 +143,8 @@ class OpenMeteoIngestor:
             "daily": "river_discharge,river_discharge_p25,river_discharge_p75",
             "forecast_days": forecast_days,
         }
+        if past_days > 0:
+            params["past_days"] = past_days
         try:
             resp = self.session.get(OPEN_METEO_FLOOD_URL, params=params, timeout=self.timeout)
             resp.raise_for_status()
@@ -214,6 +218,7 @@ class OpenMeteoIngestor:
         rain_threshold_mm: float = 64.5,
         discharge_threshold_m3s: float = 150.0,
         forecast_days: int = 7,
+        past_days: int = 0,
     ) -> Dict[str, Any]:
         """
         Primary method: fetches + processes Open-Meteo data for a single district.
@@ -229,19 +234,20 @@ class OpenMeteoIngestor:
         Returns:
             A flat telemetry dict compatible with ML feature engineering.
         """
+        cache_key = f"{district}_{forecast_days}_{past_days}"
         now = time.time()
-        if district in _DISTRICT_CACHE:
-            cached_time, cached_data = _DISTRICT_CACHE[district]
+        if cache_key in _DISTRICT_CACHE:
+            cached_time, cached_data = _DISTRICT_CACHE[cache_key]
             if (now - cached_time) < CACHE_TTL_SECONDS:
                 return cached_data
 
-        atm_data = self.fetch_atmospheric_forecast(lat, lon, forecast_days=forecast_days)
-        flood_data = self.fetch_flood_forecast(lat, lon, forecast_days=forecast_days)
+        atm_data = self.fetch_atmospheric_forecast(lat, lon, forecast_days=forecast_days, past_days=past_days)
+        flood_data = self.fetch_flood_forecast(lat, lon, forecast_days=forecast_days, past_days=past_days)
 
         daily = atm_data.get("daily", {})
         flood_daily = flood_data.get("daily", {})
 
-        # Extract daily arrays (next 3 days = indices 0,1,2)
+        # Extract daily arrays (upcoming 3 days start at past_days offset)
         daily_precip = _safe_list(daily.get("precipitation_sum", []), 0.0)
         daily_temp_max = _safe_list(daily.get("temperature_2m_max", []), 32.0)
         daily_temp_min = _safe_list(daily.get("temperature_2m_min", []), 25.0)
@@ -253,14 +259,18 @@ class OpenMeteoIngestor:
         daily_discharge_p25 = _safe_list(flood_daily.get("river_discharge_p25", []), 0.0)
         daily_discharge_p75 = _safe_list(flood_daily.get("river_discharge_p75", []), 0.0)
 
+        offset = min(past_days, len(daily_precip)) if past_days > 0 else 0
+        f_offset = min(past_days, len(daily_discharge)) if past_days > 0 else 0
+
         # Peak values over next 3 forecast days
-        max_precip_24h = _safe_max(daily_precip[:3], 0.0)
-        max_temp = _safe_max(daily_temp_max[:3], 32.0)
-        min_temp = min(daily_temp_min[:3]) if daily_temp_min[:3] else 25.0
-        max_wind = _safe_max(daily_wind_max[:3], 10.0)
-        max_gusts = _safe_max(daily_wind_gusts[:3], 10.0)
-        max_discharge = _safe_max(daily_discharge[:3], 0.0)
-        max_discharge_p75 = _safe_max(daily_discharge_p75[:3], 0.0)
+        max_precip_24h = _safe_max(daily_precip[offset:offset + 3], 0.0)
+        max_temp = _safe_max(daily_temp_max[offset:offset + 3], 32.0)
+        min_temp_slice = daily_temp_min[offset:offset + 3]
+        min_temp = min(min_temp_slice) if min_temp_slice else 25.0
+        max_wind = _safe_max(daily_wind_max[offset:offset + 3], 10.0)
+        max_gusts = _safe_max(daily_wind_gusts[offset:offset + 3], 10.0)
+        max_discharge = _safe_max(daily_discharge[f_offset:f_offset + 3], 0.0)
+        max_discharge_p75 = _safe_max(daily_discharge_p75[f_offset:f_offset + 3], 0.0)
 
         # ── Risk ratio calculations ───────────────────────────────────────────
         rain_ratio = round(
@@ -312,7 +322,7 @@ class OpenMeteoIngestor:
             "has_atmospheric_data": bool(daily_precip),
             "has_flood_data": bool(daily_discharge),
         }
-        _DISTRICT_CACHE[district] = (now, result)
+        _DISTRICT_CACHE[cache_key] = (now, result)
         return result
 
     def get_all_districts_telemetry(

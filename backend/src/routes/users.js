@@ -215,7 +215,7 @@ router.put(
       .withMessage('Unsupported language code'),
     body('alertThreshold')
       .optional()
-      .isIn(['Low', 'Medium', 'High', 'Critical'])
+      .isIn(['Low', 'Medium', 'High', 'Critical', 'Advisory', 'Watch', 'Warning', 'Emergency'])
       .withMessage('Invalid alert threshold'),
     body('notificationsEnabled').optional().isBoolean(),
   ],

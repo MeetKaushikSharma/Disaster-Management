@@ -6,14 +6,71 @@
  */
 
 const express = require('express');
+const axios = require('axios');
 const { body, param, query } = require('express-validator');
 const AiAlert = require('../models/AiAlert');
+const AdminUser = require('../models/AdminUser');
 const DisasterEvent = require('../models/DisasterEvent');
-const { protect, requireRole } = require('../middleware/auth');
+const { protect } = require('../middleware/auth');
 const validate = require('../middleware/validate');
 const alertService = require('../services/alertService');
 
 const router = express.Router();
+
+const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000';
+const INGEST_DEDUP_WINDOW_MS = 30 * 60 * 1000;
+
+/**
+ * Maps free-form AI hazard labels to canonical DisasterEvent.DISASTER_TYPES.
+ */
+function normalizeHazardType(rawType) {
+  const validTypes = DisasterEvent.DISASTER_TYPES || [
+    'Flood', 'FlashFlood', 'HeavyRainfall', 'UrbanWaterlogging', 'Storm',
+    'Earthquake', 'Cyclone', 'Landslide', 'Fire', 'Tsunami', 'Drought',
+    'Heatwave', 'Coldwave', 'ChemicalSpill', 'Other',
+  ];
+  if (!rawType) return 'Other';
+  if (validTypes.includes(rawType)) return rawType;
+
+  const lower = String(rawType).toLowerCase();
+  if (lower.includes('flash')) return 'FlashFlood';
+  if (lower.includes('flood') || lower.includes('river') || lower.includes('inundation')) return 'Flood';
+  if (lower.includes('rain')) return 'HeavyRainfall';
+  if (lower.includes('waterlog')) return 'UrbanWaterlogging';
+  if (lower.includes('cyclone')) return 'Cyclone';
+  if (lower.includes('storm') || lower.includes('wind') || lower.includes('squall')) return 'Storm';
+  if (lower.includes('heat')) return 'Heatwave';
+  if (lower.includes('cold')) return 'Coldwave';
+  if (lower.includes('quake')) return 'Earthquake';
+  if (lower.includes('landslide')) return 'Landslide';
+  if (lower.includes('fire')) return 'Fire';
+  if (lower.includes('tsunami')) return 'Tsunami';
+  if (lower.includes('drought')) return 'Drought';
+  if (lower.includes('chemical')) return 'ChemicalSpill';
+  return 'Other';
+}
+
+/**
+ * Ensures anomalyFeatures conforms to the [AnomalyFeatureSchema] array shape.
+ */
+function normalizeAnomalyFeatures(features) {
+  if (Array.isArray(features)) return features;
+  if (features && typeof features === 'object') {
+    return Object.entries(features).map(([indicator, meta]) => ({
+      indicator,
+      currentValue: Number(meta?.current ?? meta?.value ?? 0),
+      baselineMean: Number(meta?.value ?? 0),
+      baselineStd: 0,
+      deviationScore: 0,
+      unit: indicator.includes('rain') ? 'mm'
+        : indicator.includes('temp') ? '°C'
+        : indicator.includes('wind') ? 'km/h'
+        : indicator.includes('river') ? 'm'
+        : '',
+    }));
+  }
+  return [];
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /api/ai-alerts — List AI alerts
@@ -58,6 +115,7 @@ router.get(
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/ai-alerts/ingest — Ingest proposed alerts from AI Service
+// Deduplicates pending alerts for the same (district, hazardType) within 30m.
 // ─────────────────────────────────────────────────────────────────────────────
 router.post(
   '/ingest',
@@ -71,9 +129,44 @@ router.post(
   validate,
   async (req, res, next) => {
     try {
-      const alert = await AiAlert.create(req.body);
+      const normalizedHazard = normalizeHazardType(req.body.hazardType);
+      const normalizedFeatures = normalizeAnomalyFeatures(req.body.anomalyFeatures);
+      const cutoff = new Date(Date.now() - INGEST_DEDUP_WINDOW_MS);
+
+      const existingPending = await AiAlert.findOne({
+        district: req.body.district,
+        hazardType: { $in: [req.body.hazardType, normalizedHazard] },
+        status: 'pending_review',
+        createdAt: { $gte: cutoff },
+      }).sort({ createdAt: -1 });
+
+      if (existingPending) {
+        existingPending.score = Math.max(existingPending.score || 0, Number(req.body.score));
+        existingPending.recommendedSeverity = req.body.recommendedSeverity || existingPending.recommendedSeverity;
+        existingPending.explanation = req.body.explanation;
+        if (normalizedFeatures.length > 0) existingPending.anomalyFeatures = normalizedFeatures;
+        if (req.body.forecastData) existingPending.forecastData = req.body.forecastData;
+        if (req.body.riskScores) existingPending.riskScores = req.body.riskScores;
+        if (req.body.suggestedActions) existingPending.suggestedActions = req.body.suggestedActions;
+        await existingPending.save();
+
+        return res.status(200).json({
+          success: true,
+          deduplicated: true,
+          message: 'Existing pending AI alert updated',
+          alert: existingPending,
+        });
+      }
+
+      const payload = {
+        ...req.body,
+        hazardType: normalizedHazard,
+        anomalyFeatures: normalizedFeatures,
+      };
+      const alert = await AiAlert.create(payload);
       res.status(201).json({
         success: true,
+        deduplicated: false,
         message: 'AI alert proposal created',
         alert,
       });
@@ -82,6 +175,29 @@ router.post(
     }
   }
 );
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/ai-alerts/scan — Trigger an immediate scan on the AI microservice
+// ─────────────────────────────────────────────────────────────────────────────
+router.post('/scan', protect, async (req, res) => {
+  try {
+    const surgeDistrict = req.body?.surgeDistrict || req.query?.surge_district;
+    const url = surgeDistrict
+      ? `${AI_SERVICE_URL}/scan?surge_district=${encodeURIComponent(surgeDistrict)}`
+      : `${AI_SERVICE_URL}/scan`;
+    const aiRes = await axios.post(url, {}, { timeout: 6000 });
+    return res.json({
+      success: true,
+      message: aiRes.data?.message || 'AI scan triggered',
+      aiResponse: aiRes.data,
+    });
+  } catch (err) {
+    return res.status(503).json({
+      success: false,
+      message: `AI service unreachable at ${AI_SERVICE_URL}: ${err.message}`,
+    });
+  }
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /api/ai-alerts/:id/promote — Promote AI Alert to DisasterEvent
@@ -132,9 +248,11 @@ router.post(
         : DISTRICT_COORDS[aiAlert.district] || [82.9739, 25.3176];
 
       const radiusKm = req.body.radiusKm || aiAlert.suggestedRadiusKm || 15;
+      const canonicalType = normalizeHazardType(aiAlert.hazardType);
+      const broadcastToAll = req.body.broadcastToAll !== undefined ? Boolean(req.body.broadcastToAll) : true;
 
       const title = req.body.customTitle ||
-        `[AI Early Warning] ${aiAlert.hazardType} Alert in ${aiAlert.district}`;
+        `[AI Early Warning] ${canonicalType} Alert in ${aiAlert.district}`;
 
       const description = req.body.customDescription ||
         `${aiAlert.explanation} Citizens in ${aiAlert.district} should remain vigilant and monitor advisories.`;
@@ -142,7 +260,7 @@ router.post(
       // Create new DisasterEvent
       const event = await DisasterEvent.create({
         title,
-        type: aiAlert.hazardType,
+        type: canonicalType,
         severity: aiAlert.recommendedSeverity || 'Watch',
         description,
         targetStates: [aiAlert.state],
@@ -151,7 +269,7 @@ router.post(
         district: aiAlert.district,
         translations: {
           hi: {
-            title: req.body.hindiTitle || `[चेतावनी] ${aiAlert.district} में ${aiAlert.hazardType} का खतरा`,
+            title: req.body.hindiTitle || `[चेतावनी] ${aiAlert.district} में ${canonicalType} का खतरा`,
             description: req.body.hindiDescription || `${aiAlert.district} में अलर्ट जारी। कृपया सुरक्षित स्थान पर रहें।`,
           },
         },
@@ -162,6 +280,8 @@ router.post(
         },
         radiusKm,
         bufferRadiusKm: 5,
+        broadcastToAll,
+        source: 'ai_promotion',
         status: targetStatus,
         createdBy: req.admin._id,
         approvalWorkflow: {
@@ -181,10 +301,12 @@ router.post(
       await aiAlert.save();
 
       // If directly published, dispatch alerts immediately
+      let dispatchResult = null;
       if (targetStatus === 'published' || targetStatus === 'active') {
-        alertService.dispatchAlerts(event).catch((err) =>
-          console.error('[AiAlerts] Auto-dispatch failed on direct promote:', err.message)
-        );
+        dispatchResult = await alertService.dispatchAlerts(event).catch((err) => {
+          console.error('[AiAlerts] Auto-dispatch failed on direct promote:', err.message);
+          return null;
+        });
       }
 
       res.status(201).json({
@@ -192,6 +314,7 @@ router.post(
         message: `AI alert promoted to event (${targetStatus})`,
         event,
         aiAlert,
+        dispatchResult,
       });
     } catch (err) {
       next(err);
@@ -281,6 +404,17 @@ router.patch(
       const reviewerName = req.body.reviewedBy || 'HITL Operator';
 
       if (rawStatus.includes('approve')) {
+        if (aiAlert.status === 'approved_into_event' && aiAlert.linkedEventId) {
+          const existingEvent = await DisasterEvent.findById(aiAlert.linkedEventId);
+          return res.json({
+            success: true,
+            alreadyApproved: true,
+            message: 'AI Alert was already approved and broadcasted.',
+            alert: aiAlert,
+            event: existingEvent,
+          });
+        }
+
         aiAlert.status = 'approved_into_event';
         aiAlert.reviewedByName = reviewerName;
         aiAlert.reviewedAt = new Date();
@@ -301,21 +435,28 @@ router.patch(
             ? aiAlert.suggestedCentre
             : DISTRICT_COORDS[aiAlert.district] || [77.2090, 28.6139];
 
-        // Map severity to standard Event severity
+        // Map severity cleanly
         const sevMap = {
-          Emergency: 'Critical',
-          Warning: 'High',
-          Watch: 'Medium',
-          Advisory: 'Low',
+          Emergency: 'Emergency',
+          Warning: 'Warning',
+          Watch: 'Watch',
+          Advisory: 'Advisory',
+          Critical: 'Critical',
+          High: 'High',
+          Medium: 'Medium',
+          Low: 'Low',
         };
-        const eventSeverity = sevMap[aiAlert.recommendedSeverity] || 'High';
+        const eventSeverity = sevMap[aiAlert.recommendedSeverity] || 'Warning';
+        const canonicalType = normalizeHazardType(aiAlert.hazardType);
+        const broadcastToAll = req.body.broadcastToAll !== undefined ? Boolean(req.body.broadcastToAll) : true;
+
+        // Resolve system/admin user for attribution when approved from Telegram
+        const fallbackAdmin = await AdminUser.findOne({ isActive: true }).select('_id').lean();
 
         // Auto-promote to live DisasterEvent
         const event = await DisasterEvent.create({
-          title: `[AI Alert APPROVED] ${aiAlert.hazardType} in ${aiAlert.district}`,
-          type: aiAlert.hazardType.includes('Flood') ? 'Flood' :
-                aiAlert.hazardType.includes('Heat') ? 'Heatwave' :
-                aiAlert.hazardType.includes('Storm') ? 'Storm' : 'Other',
+          title: `[AI Alert] ${canonicalType} Warning — ${aiAlert.district}`,
+          type: canonicalType,
           severity: eventSeverity,
           description: aiAlert.explanation,
           targetStates: [aiAlert.state],
@@ -324,7 +465,7 @@ router.patch(
           district: aiAlert.district,
           translations: {
             hi: {
-              title: `[पुष्ट चेतावनी] ${aiAlert.district} में ${aiAlert.hazardType}`,
+              title: `[पुष्ट चेतावनी] ${aiAlert.district} में ${canonicalType}`,
               description: `${aiAlert.district} में आपदा चेतावनी अनुमोदित। सावधानी बरतें।`,
             },
           },
@@ -335,7 +476,10 @@ router.patch(
           },
           radiusKm: aiAlert.suggestedRadiusKm || 15,
           bufferRadiusKm: 5,
+          broadcastToAll,
+          source: 'telegram_hitl',
           status: 'active',
+          ...(fallbackAdmin ? { createdBy: fallbackAdmin._id } : {}),
           approvalWorkflow: {
             submittedAt: new Date(),
             approvedAt: new Date(),
@@ -346,16 +490,18 @@ router.patch(
         aiAlert.linkedEventId = event._id;
         await aiAlert.save();
 
-        // Dispatch FCM notifications to citizens
-        alertService.dispatchAlerts(event).catch((err) =>
-          console.error('[AiAlerts] Auto-dispatch failed on HITL approve:', err.message)
-        );
+        // Dispatch FCM notifications to citizens (geo-fenced or all devices)
+        const dispatchResult = await alertService.dispatchAlerts(event).catch((err) => {
+          console.error('[AiAlerts] Auto-dispatch failed on HITL approve:', err.message);
+          return null;
+        });
 
         return res.json({
           success: true,
           message: `AI Alert approved and broadcasted as active event: ${event.title}`,
           alert: aiAlert,
           event,
+          dispatchResult,
         });
       } else {
         // Rejection / dismissal

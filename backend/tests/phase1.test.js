@@ -49,12 +49,12 @@ beforeAll(async () => {
     isActive: true,
   });
   adminId = admin._id;
-});
+}, 60000);
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongod.stop();
-});
+  if (mongod) await mongod.stop();
+}, 30000);
 
 afterEach(async () => {
   // Clean up data between tests — DO NOT delete AdminUser (created once in beforeAll)

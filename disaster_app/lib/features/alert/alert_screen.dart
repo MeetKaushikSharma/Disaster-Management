@@ -24,7 +24,12 @@ class _AlertScreenState extends State<AlertScreen> {
   bool _isLoading = true;
   double _userLat = LocationService.defaultLat;
   double _userLng = LocationService.defaultLng;
-  DisasterAlert? _activeAlert;
+  List<DisasterAlert> _activeAlerts = [];
+  final Set<String> _shownAlarmIds = {};
+  bool _isAlarmDialogOpen = false;
+
+  DisasterAlert? get _activeAlert =>
+      _activeAlerts.isNotEmpty ? _activeAlerts.first : null;
 
   String? _userId;
   Timer? _pollingTimer;
@@ -46,11 +51,12 @@ class _AlertScreenState extends State<AlertScreen> {
 
   Future<void> _handleCheckIn(String status) async {
     setState(() => _isSubmittingCheckIn = true);
+    final selectedDistrict = await StorageService.getDistrict();
     final ok = await ApiService().submitCitizenCheckIn(
       status: status,
       lng: _userLng,
       lat: _userLat,
-      district: 'Varanasi',
+      district: selectedDistrict == 'All' ? 'Delhi' : selectedDistrict,
       eventId: _activeAlert?.id,
     );
 
@@ -91,17 +97,48 @@ class _AlertScreenState extends State<AlertScreen> {
     NotificationService().onAlertReceived = () {
       if (mounted) _initData();
     };
+    NotificationService().onUrgentAlertPush = (_) {
+      if (mounted) _initData();
+    };
   }
 
   @override
   void dispose() {
     _pollingTimer?.cancel();
     NotificationService().onAlertReceived = null;
+    NotificationService().onUrgentAlertPush = null;
     super.dispose();
   }
 
+  void _presentAlarmIfNeeded(DisasterAlert alert) {
+    if (!mounted || _isAlarmDialogOpen || _shownAlarmIds.contains(alert.id)) {
+      return;
+    }
+    final sev = alert.severity.toLowerCase();
+    if (sev == 'critical' || sev == 'emergency' || sev == 'high' || sev == 'warning') {
+      _shownAlarmIds.add(alert.id);
+      _isAlarmDialogOpen = true;
+      AudioService().playEmergencyBuzzer();
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => AlarmDialog(
+          alert: alert,
+          onDismiss: () {
+            _isAlarmDialogOpen = false;
+            if (mounted) setState(() {});
+          },
+        ),
+      ).then((_) {
+        _isAlarmDialogOpen = false;
+      });
+    }
+  }
+
   Future<void> _initData() async {
-    setState(() => _isLoading = true);
+    if (_activeAlerts.isEmpty && mounted) {
+      setState(() => _isLoading = true);
+    }
 
     // 1. Get GPS Location
     final pos = await LocationService().getCurrentLocation();
@@ -111,10 +148,8 @@ class _AlertScreenState extends State<AlertScreen> {
     }
 
     // 2. Register / re-register user with backend (idempotent — safe to call repeatedly)
-    //    This ensures the user document exists in MongoDB with the correct location.
     _userId = await StorageService.getUserId();
     if (_userId == null) {
-      // First launch: register a device user with a placeholder phone & location
       final lang = await StorageService.getLanguage();
       final fcmToken = await StorageService.getFcmToken();
       _userId = await ApiService().registerUser(
@@ -127,27 +162,31 @@ class _AlertScreenState extends State<AlertScreen> {
       );
       debugPrint('[AlertScreen] New user registered: $_userId');
 
-      // If we just got the user ID, flush any pending token
       if (_userId != null) {
         await NotificationService().sendPendingToken(_userId!);
       }
     } else {
-      // Already registered — just sync the latest location
       await ApiService().sendLocationHeartbeat(_userId!, _userLng, _userLat);
       debugPrint('[AlertScreen] Location synced for $_userId');
     }
 
-    // 3. Fetch Active Disaster Events
-    final events = await ApiService().getActiveDisasterEvents();
-    if (events.isNotEmpty) {
-      _activeAlert = events.first;
-      await StorageService.saveActiveAlert(_activeAlert);
+    // 3. Fetch Active Disaster Events (authoritative server check clears retracted alerts)
+    final events = await ApiService().fetchActiveDisasterEventsOrNull();
+    if (events != null) {
+      _activeAlerts = events;
+      await StorageService.saveActiveAlert(
+        _activeAlerts.isNotEmpty ? _activeAlerts.first : null,
+      );
     } else {
-      _activeAlert = await StorageService.getActiveAlert();
+      final cached = await StorageService.getActiveAlert();
+      _activeAlerts = cached != null ? [cached] : [];
     }
 
     if (mounted) {
       setState(() => _isLoading = false);
+      if (_activeAlerts.isNotEmpty) {
+        _presentAlarmIfNeeded(_activeAlerts.first);
+      }
     }
   }
 
@@ -167,7 +206,7 @@ class _AlertScreenState extends State<AlertScreen> {
     );
 
     setState(() {
-      _activeAlert = testAlert;
+      _activeAlerts = [testAlert, ..._activeAlerts.where((a) => !a.id.startsWith('sim_test_'))];
     });
 
     AudioService().playEmergencyBuzzer();
@@ -260,6 +299,48 @@ class _AlertScreenState extends State<AlertScreen> {
                         // 3. Hero card (Status)
                         if (_activeAlert != null) ...[
                           _buildActiveAlertCard(t),
+                          if (_activeAlerts.length > 1) ...[
+                            const SizedBox(height: 12),
+                            ..._activeAlerts.skip(1).take(3).map(
+                              (extra) => Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: SectionCard(
+                                  child: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.campaign_rounded,
+                                        color: AppTheme.warningAmber,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              extra.title,
+                                              style: const TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w700,
+                                                color: AppTheme.textPrimary,
+                                              ),
+                                            ),
+                                            Text(
+                                              '${extra.severity} · ${extra.type}',
+                                              style: const TextStyle(
+                                                fontSize: 11,
+                                                color: AppTheme.textSecondary,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ] else ...[
                           _buildNormalStatusCard(t),
                         ],
@@ -568,7 +649,8 @@ class _AlertScreenState extends State<AlertScreen> {
 
   Widget _buildActiveAlertCard(AppLocalizations t) {
     final alert = _activeAlert!;
-    final isCritical = alert.severity.toLowerCase() == 'critical';
+    final sevLower = alert.severity.toLowerCase();
+    final isCritical = sevLower == 'critical' || sevLower == 'emergency' || sevLower == 'high' || sevLower == 'warning';
     final color = isCritical ? AppTheme.dangerRed : AppTheme.warningAmber;
 
     return SectionCard(

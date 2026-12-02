@@ -21,12 +21,26 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
-  const [introFinished, setIntroFinished] = useState(false);
+  const [introFinished, setIntroFinished] = useState(() => {
+    try {
+      return sessionStorage.getItem('raksasetu_intro_seen') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const completeIntro = () => {
+    try {
+      sessionStorage.setItem('raksasetu_intro_seen', '1');
+    } catch {
+      // ignore storage errors
+    }
+    setIntroFinished(true);
+  };
 
   /*
-   * Show the intro video first.
-   * The application routes are not rendered until
-   * the video has completely finished.
+   * Show the intro video first on initial session load, with a Skip button
+   * and error fallback so operators are never blocked.
    */
   if (!introFinished) {
     return (
@@ -48,7 +62,8 @@ export default function App() {
           autoPlay
           muted
           playsInline
-          onEnded={() => setIntroFinished(true)}
+          onEnded={completeIntro}
+          onError={completeIntro}
           style={{
             width: '100%',
             height: '100%',
@@ -57,6 +72,26 @@ export default function App() {
         >
           <source src="/intro-video.mp4" type="video/mp4" />
         </video>
+        <button
+          type="button"
+          onClick={completeIntro}
+          style={{
+            position: 'fixed',
+            bottom: 24,
+            right: 24,
+            padding: '10px 18px',
+            borderRadius: 999,
+            border: '1px solid rgba(255,255,255,0.35)',
+            background: 'rgba(15,23,42,0.75)',
+            color: '#fff',
+            fontWeight: 600,
+            fontSize: 13,
+            cursor: 'pointer',
+            backdropFilter: 'blur(8px)',
+          }}
+        >
+          Skip Intro →
+        </button>
       </div>
     );
   }

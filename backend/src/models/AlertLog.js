@@ -74,7 +74,7 @@ const alertLogSchema = new mongoose.Schema(
     // ── Severity at time of send (event severity may change via downgrade) ─────
     severityAtSend: {
       type: String,
-      enum: ['Low', 'Medium', 'High', 'Critical'],
+      enum: ['Low', 'Medium', 'High', 'Critical', 'Advisory', 'Watch', 'Warning', 'Emergency'],
     },
 
     // ── Location snapshot (user's coords at time of alert) ────────────────────

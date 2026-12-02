@@ -8,9 +8,10 @@ storm hazard categories, and proposes actionable alerts to the Cloud Backend.
 """
 
 import os
+import html
 import asyncio
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Dict, Any, List
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, BackgroundTasks, Query
@@ -23,18 +24,23 @@ load_dotenv()
 
 from ingestors.imd_ingestor import ImdIngestor, DISTRICT_BASELINES
 from ingestors.cwc_ingestor import CwcIngestor, RIVER_STATIONS
+from ingestors.open_meteo_ingestor import OpenMeteoIngestor
+from ingestors.windy_ingestor import WindyIngestor
 from models.anomaly_detector import AnomalyDetector
+from models.feature_engineer import FeatureEngineer
 from engine.risk_rules import RiskEngine
 from grid.delhi_ncr_grid import PRIMARY_STATIONS, NCR_BOUNDS
 from grid.interpolator import SpatialInterpolator, LAYER_SCALES
 from models.prediction_engine import PredictionEngine
 
-# â”€â”€ Configuration â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Configuration ─────────────────────────────────────────────────────────────
 BACKEND_API_URL = os.getenv("BACKEND_API_URL", "http://localhost:5000/api")
 SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "300"))
 ANOMALY_THRESHOLD = float(os.getenv("ANOMALY_THRESHOLD", "0.55"))
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
-# Heatwave thresholds for Delhi-NCR (IMD standard: â‰¥40Â°C or â‰¥4.5Â°C above normal)
+# Heatwave thresholds for Delhi-NCR (IMD standard: ≥40°C or ≥4.5°C above normal)
 HEATWAVE_TEMP_C = float(os.getenv("HEATWAVE_TEMP_C", "40.0"))
 HEATWAVE_DEVIATION_C = float(os.getenv("HEATWAVE_DEVIATION_C", "4.5"))
 
@@ -49,16 +55,87 @@ last_scan_info = {
 
 imd_ingestor = ImdIngestor(state="Delhi NCR")
 cwc_ingestor = CwcIngestor(state="Delhi NCR")
+open_meteo_ingestor = OpenMeteoIngestor()
+windy_ingestor = WindyIngestor()
+feature_engineer = FeatureEngineer()
 anomaly_detector = AnomalyDetector(anomaly_threshold=ANOMALY_THRESHOLD)
 risk_engine = RiskEngine()
 spatial_interpolator = SpatialInterpolator(p_power=2.0)
 prediction_engine = PredictionEngine()
 
 # In-memory caches for low-latency map and forecast queries
-district_telemetry_cache = {}
-district_history_cache = {d: [] for d in PRIMARY_STATIONS.keys()}
-cached_predictions = []
-cached_grid_layers = {}
+district_telemetry_cache: Dict[str, Dict[str, float]] = {}
+district_history_cache: Dict[str, List[Dict[str, Any]]] = {d: [] for d in PRIMARY_STATIONS.keys()}
+cached_predictions: List[Dict[str, Any]] = []
+cached_grid_layers: Dict[str, List[Dict[str, Any]]] = {}
+
+
+def normalize_hazard_type(raw_hazard: Optional[str]) -> str:
+    """Maps descriptive AI hazard names to canonical backend DisasterEvent types."""
+    if not raw_hazard:
+        return "Flood"
+    lower = raw_hazard.lower()
+    if "flash" in lower:
+        return "FlashFlood"
+    if "flood" in lower or "river" in lower or "inundation" in lower:
+        return "Flood"
+    if "heat" in lower:
+        return "Heatwave"
+    if "storm" in lower or "wind" in lower or "squall" in lower:
+        return "Storm"
+    return raw_hazard
+
+
+def bootstrap_district_history(district: str) -> List[Dict[str, Any]]:
+    """
+    Ensures at least 14 sequential telemetry records exist for `district`
+    so both XGBoost (>=3) and PyTorch LSTM (>=12) run from scan #1.
+    """
+    existing = district_history_cache.get(district, [])
+    if len(existing) >= 14:
+        return existing
+
+    station = PRIMARY_STATIONS.get(district)
+    if not station:
+        return existing
+
+    try:
+        om = open_meteo_ingestor.get_district_telemetry(
+            district=district,
+            lat=station["lat"],
+            lon=station["lng"],
+            rain_threshold_mm=station.get("rain_threshold_mm", 64.5),
+            discharge_threshold_m3s=station.get("discharge_threshold_m3s", 150.0),
+            forecast_days=7,
+            past_days=7,
+        )
+        om_readings = feature_engineer.open_meteo_telemetry_to_readings(
+            om,
+            discharge_scale=station.get("discharge_scale", 10.0),
+            base_river_level=station.get("normal_river_level", 200.0),
+        )
+        if len(om_readings) >= 12:
+            district_history_cache[district] = om_readings + existing[-4:]
+            return district_history_cache[district]
+    except Exception as exc:
+        print(f"[AI Service] Open-Meteo history bootstrap warning for {district}: {exc}")
+
+    # Fallback: pad with baseline snapshots if offline so models can still execute
+    base = DISTRICT_BASELINES.get(district, {"normal_rain": 8.0, "normal_temp": 33.0})
+    normal_river = station.get("normal_river_level", 200.0)
+    seed_rows = [
+        {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "district": district,
+            "rainfall_mm": float(base.get("normal_rain", 8.0)),
+            "temperature_c": float(base.get("normal_temp", 33.0)),
+            "wind_speed_kmh": 12.0,
+            "river_level_m": float(normal_river),
+        }
+        for _ in range(14 - len(existing))
+    ]
+    district_history_cache[district] = seed_rows + existing
+    return district_history_cache[district]
 
 
 def _push_to_backend(endpoint: str, payload: dict, label: str = "") -> bool:
@@ -109,7 +186,24 @@ async def run_scheduled_scan(surge_district: Optional[str] = None):
         rain_mm = imd_data.get("rainfall_mm", 0.0)
         wind_kmh = imd_data.get("wind_speed_kmh", 0.0)
         humidity = imd_data.get("humidity_pct", 50)
-        river_m = cwc_data.get("river_level_m", cwc_info["normal_level"])
+        river_m = cwc_data.get("water_level_m", cwc_info["normal_level"])
+
+        # Optional Windy Point Forecast enrichment when WINDY_POINT_FORECAST_KEY is set
+        if not is_surge and windy_ingestor.is_configured:
+            windy_pt = windy_ingestor.fetch_point_forecast(base["lat"], base["lng"])
+            if windy_pt:
+                if windy_pt.get("temperature_c") is not None:
+                    temp_c = windy_pt["temperature_c"]
+                    imd_data["temperature_c"] = temp_c
+                if windy_pt.get("wind_speed_kmh") is not None:
+                    wind_kmh = windy_pt["wind_speed_kmh"]
+                    imd_data["wind_speed_kmh"] = wind_kmh
+                if windy_pt.get("rainfall_mm") is not None and windy_pt["rainfall_mm"] > rain_mm:
+                    rain_mm = windy_pt["rainfall_mm"]
+                    imd_data["rainfall_mm"] = rain_mm
+
+        # Ensure history buffer has 14+ steps for XGBoost + LSTM
+        bootstrap_district_history(district)
 
         # Cache live telemetry reading for spatial interpolator & ML history
         district_telemetry_cache[district] = {
@@ -119,10 +213,9 @@ async def run_scheduled_scan(surge_district: Optional[str] = None):
             "river_level_m": river_m,
             "risk_score": 20.0,
         }
-        if district not in district_history_cache:
-            district_history_cache[district] = []
         district_history_cache[district].append({
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "district": district,
             "rainfall_mm": rain_mm,
             "temperature_c": temp_c,
             "wind_speed_kmh": wind_kmh,
@@ -203,6 +296,8 @@ async def run_scheduled_scan(surge_district: Optional[str] = None):
         score, features, rec_sev, explanation = anomaly_detector.evaluate_telemetry(
             district, imd_data, cwc_data, baseline_stats
         )
+        if district in district_telemetry_cache:
+            district_telemetry_cache[district]["risk_score"] = round(score * 100.0, 1)
 
         # ── Step 4: Heatwave check (independent of flood score) ─────────────────
         heatwave_triggered = False
@@ -322,6 +417,16 @@ async def run_scheduled_scan(surge_district: Optional[str] = None):
         predictions = prediction_engine.predict_all_districts(district_history_cache)
         cached_predictions = predictions
 
+        # Sync composite risk score into telemetry cache before grid interpolation
+        for pred in predictions:
+            dist_name = pred["district"]
+            comp_pct = round(pred.get("riskScores", {}).get("composite", 0.0) * 100.0, 1)
+            if dist_name in district_telemetry_cache:
+                district_telemetry_cache[dist_name]["risk_score"] = max(
+                    district_telemetry_cache[dist_name].get("risk_score", 0.0),
+                    comp_pct,
+                )
+
         # Push forecast batch to backend
         _push_to_backend(
             "/heatmap/predictions/batch",
@@ -332,10 +437,24 @@ async def run_scheduled_scan(surge_district: Optional[str] = None):
         # Step 9: Check for High-Risk Predictive Alerts
         for pred in predictions:
             if pred.get("shouldAlert", False):
+                canonical_hazard = normalize_hazard_type(pred.get("dominantHazard"))
+                preds_map = pred.get("predictions", {})
+                anomaly_list = [
+                    {
+                        "indicator": ind,
+                        "currentValue": float(val_obj.get("current", val_obj.get("value", 0.0))),
+                        "baselineMean": float(val_obj.get("value", 0.0)),
+                        "baselineStd": 0.0,
+                        "deviationScore": 0.0,
+                        "unit": "mm" if "rain" in ind else ("°C" if "temp" in ind else ("km/h" if "wind" in ind else "m")),
+                    }
+                    for ind, val_obj in preds_map.items()
+                    if isinstance(val_obj, dict)
+                ]
                 pred_alert = {
                     "state": pred.get("state", "Delhi NCR"),
                     "district": pred["district"],
-                    "hazardType": pred.get("dominantHazard", "Disaster Hazard"),
+                    "hazardType": canonical_hazard,
                     "score": pred["riskScores"]["composite"],
                     "threshold": 0.60,
                     "recommendedSeverity": pred.get("predictedSeverity", "Warning"),
@@ -343,7 +462,9 @@ async def run_scheduled_scan(surge_district: Optional[str] = None):
                     "suggestedRadiusKm": 15,
                     "isPredictive": True,
                     "predictionHorizon": pred.get("predictionHorizon", "6h"),
-                    "predictionDetails": pred.get("predictions", {}),
+                    "predictionDetails": preds_map,
+                    "anomalyFeatures": anomaly_list,
+                    "riskScores": pred.get("riskScores", {}),
                     "explanation": f"PREDICTIVE EARLY WARNING: {pred.get('explanation', '')}",
                     "suggestedActions": [
                         f"Deploy precautionary measures in {pred['district']} based on 6h ML forecast",
@@ -515,6 +636,45 @@ def get_heatmap_layers():
     }
 
 
+class TelegramNotifyRequest(BaseModel):
+    title: str
+    type: str
+    severity: str
+    district: Optional[str] = "Delhi"
+    state: Optional[str] = "Delhi NCR"
+    description: Optional[str] = ""
+    broadcastToAll: Optional[bool] = False
+
+
+@app.post("/telegram/notify")
+def notify_telegram_admin(req: TelegramNotifyRequest):
+    """Mirrors an admin-published alert notice to the configured Telegram admin chat."""
+    if not TELEGRAM_BOT_TOKEN or not ADMIN_CHAT_ID or "your_" in TELEGRAM_BOT_TOKEN:
+        return {"success": False, "skipped": True, "message": "Telegram bot not configured"}
+
+    mode_label = "Global Broadcast (All Devices)" if req.broadcastToAll else "Geo-Fenced Zone"
+    msg = (
+        f"📢 <b>ADMIN ALERT PUBLISHED</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Title:</b> {html.escape(req.title)}\n"
+        f"📍 <b>Location:</b> {html.escape(req.district or '')}, {html.escape(req.state or '')}\n"
+        f"⚠️ <b>Hazard:</b> {html.escape(req.type)} | <b>Severity:</b> {html.escape(req.severity)}\n"
+        f"📡 <b>Delivery:</b> {html.escape(mode_label)}\n"
+    )
+    if req.description:
+        msg += f"\n📝 {html.escape(req.description[:400])}"
+
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": ADMIN_CHAT_ID, "text": msg, "parse_mode": "HTML"},
+            timeout=8,
+        )
+        return {"success": resp.status_code == 200, "statusCode": resp.status_code}
+    except Exception as exc:
+        return {"success": False, "message": str(exc)}
+
+
 @app.get("/heatmap/grid")
 def get_heatmap_grid(layer: str = "rainfall", horizon: str = "now"):
     """
@@ -522,30 +682,45 @@ def get_heatmap_grid(layer: str = "rainfall", horizon: str = "now"):
     Layers: 'rainfall' | 'temperature' | 'wind' | 'river' | 'risk'
     Horizons: 'now' | '1h' | '3h' | '6h'
     """
-    # If looking at future horizon, interpolate using predictive model outputs
-    if horizon in ["1h", "3h", "6h"] and cached_predictions:
-        pred_dict = {}
+    horizon_weights = {"1h": 1.0 / 6.0, "3h": 0.5, "6h": 1.0}
+
+    # If looking at future horizon, blend smoothly from live telemetry to 6h ML forecast
+    if horizon in horizon_weights and cached_predictions:
+        alpha = horizon_weights[horizon]
+        station_values = {}
         for p in cached_predictions:
             d = p["district"]
-            pred_dict[d] = {}
             preds = p.get("predictions", {})
-            pred_dict[d]["rainfall_mm"] = preds.get("rainfall_mm", {}).get("value", 0.0)
-            pred_dict[d]["temperature_c"] = preds.get("temperature_c", {}).get("value", 32.0)
-            pred_dict[d]["wind_speed_kmh"] = preds.get("wind_speed_kmh", {}).get("value", 12.0)
-            pred_dict[d]["river_level_m"] = preds.get("river_level_m", {}).get("value", 200.0)
-            pred_dict[d]["risk_score"] = p.get("riskScores", {}).get("composite", 0.25) * 100.0
+            live = district_telemetry_cache.get(d, {})
+            st = PRIMARY_STATIONS.get(d, {"normal_river_level": 200.0, "danger_river_level": 202.0})
+
+            if layer == "rainfall":
+                v_now = live.get("rainfall_mm", 0.0)
+                v_6h = preds.get("rainfall_mm", {}).get("value", v_now)
+                station_values[d] = (1.0 - alpha) * v_now + alpha * v_6h
+            elif layer == "temperature":
+                v_now = live.get("temperature_c", 32.0)
+                v_6h = preds.get("temperature_c", {}).get("value", v_now)
+                station_values[d] = (1.0 - alpha) * v_now + alpha * v_6h
+            elif layer == "wind":
+                v_now = live.get("wind_speed_kmh", 12.0)
+                v_6h = preds.get("wind_speed_kmh", {}).get("value", v_now)
+                station_values[d] = (1.0 - alpha) * v_now + alpha * v_6h
+            elif layer == "risk":
+                v_now = live.get("risk_score", 20.0)
+                v_6h = p.get("riskScores", {}).get("composite", 0.25) * 100.0
+                station_values[d] = (1.0 - alpha) * v_now + alpha * v_6h
+            else:  # river (% capacity)
+                norm = st["normal_river_level"]
+                dang = st["danger_river_level"]
+                r_now = live.get("river_level_m", norm)
+                r_6h = preds.get("river_level_m", {}).get("value", r_now)
+                r_interp = (1.0 - alpha) * r_now + alpha * r_6h
+                station_values[d] = max(0.0, min(100.0, ((r_interp - norm) / (dang - norm + 1e-4)) * 100.0))
 
         pts = spatial_interpolator.interpolate_layer(
-            {d: pred_dict[d].get(
-                "rainfall_mm" if layer == "rainfall" else (
-                    "temperature_c" if layer == "temperature" else (
-                        "wind_speed_kmh" if layer == "wind" else (
-                            "risk_score" if layer == "risk" else "river_level_m"
-                        )
-                    )
-                ), 0.0
-            ) for d in PRIMARY_STATIONS.keys()},
-            layer=layer
+            {d: station_values.get(d, 0.0) for d in PRIMARY_STATIONS.keys()},
+            layer=layer,
         )
         return {
             "success": True,
@@ -560,11 +735,27 @@ def get_heatmap_grid(layer: str = "rainfall", horizon: str = "now"):
     if layer in cached_grid_layers:
         pts = cached_grid_layers[layer]
     else:
-        # Fallback to computing on demand
-        pts = spatial_interpolator.interpolate_layer(
-            {d: district_telemetry_cache.get(d, {}).get("rainfall_mm", 0.0) for d in PRIMARY_STATIONS.keys()},
-            layer=layer
-        )
+        layer_field_map = {
+            "rainfall": ("rainfall_mm", 0.0),
+            "temperature": ("temperature_c", 32.0),
+            "wind": ("wind_speed_kmh", 12.0),
+            "risk": ("risk_score", 20.0),
+        }
+        if layer in layer_field_map:
+            field, default_val = layer_field_map[layer]
+            station_vals = {
+                d: district_telemetry_cache.get(d, {}).get(field, default_val)
+                for d in PRIMARY_STATIONS.keys()
+            }
+        else:
+            station_vals = {}
+            for d, st in PRIMARY_STATIONS.items():
+                norm = st["normal_river_level"]
+                dang = st["danger_river_level"]
+                actual = district_telemetry_cache.get(d, {}).get("river_level_m", norm)
+                station_vals[d] = max(0.0, min(100.0, ((actual - norm) / (dang - norm + 1e-4)) * 100.0))
+
+        pts = spatial_interpolator.interpolate_layer(station_vals, layer=layer)
 
     return {
         "success": True,
@@ -581,6 +772,8 @@ def get_predictions_forecast():
     """Returns 6-hour ensemble predictions with confidence intervals for all districts."""
     global cached_predictions
     if not cached_predictions:
+        for d in PRIMARY_STATIONS.keys():
+            bootstrap_district_history(d)
         cached_predictions = prediction_engine.predict_all_districts(district_history_cache)
 
     return {

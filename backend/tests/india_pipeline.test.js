@@ -13,6 +13,7 @@
 require('dotenv').config();
 const request = require('supertest');
 const mongoose = require('mongoose');
+const { MongoMemoryServer } = require('mongodb-memory-server');
 
 // Mock alertService so Firebase FCM sends are stubbed
 jest.mock('../src/services/alertService', () => ({
@@ -35,14 +36,15 @@ const HazardReading = require('../src/models/HazardReading');
 const OfficialWarning = require('../src/models/OfficialWarning');
 const CitizenCheckIn = require('../src/models/CitizenCheckIn');
 
+let mongod;
 let adminToken;
 let adminId;
 let sampleUser;
 
 beforeAll(async () => {
-  const uri = process.env.MONGO_URI || 'mongodb://localhost:27017/disaster_test';
+  mongod = await MongoMemoryServer.create();
   if (mongoose.connection.readyState === 0) {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 15000 });
+    await mongoose.connect(mongod.getUri(), { serverSelectionTimeoutMS: 15000 });
   }
 
   // Create or retrieve verified admin
@@ -59,12 +61,6 @@ beforeAll(async () => {
   }
   adminId = admin._id;
 
-  // Login to get JWT
-  const res = await request(app)
-    .post('/api/auth/login')
-    .send({ email: 'test_sdma@gov.in', password: 'Secret@123' });
-
-  // If login failed due to passwordHash mismatch, create direct token using jwt
   const jwt = require('jsonwebtoken');
   adminToken = jwt.sign({ id: admin._id, role: admin.role }, process.env.JWT_SECRET, { expiresIn: '1d' });
 
@@ -81,16 +77,8 @@ beforeAll(async () => {
 }, 45000);
 
 afterAll(async () => {
-  // Clean up created test records
-  await Promise.all([
-    AdminUser.deleteMany({ email: 'test_sdma@gov.in' }),
-    User.deleteMany({ phone: '+919999900001' }),
-    DisasterEvent.deleteMany({ title: /\[Test/ }),
-    AiAlert.deleteMany({ state: 'Uttar Pradesh Test' }),
-    HazardReading.deleteMany({ source: 'TEST_SUITE' }),
-    CitizenCheckIn.deleteMany({ citizenName: 'Citizen Test User' }),
-  ]);
   await mongoose.disconnect();
+  if (mongod) await mongod.stop();
 }, 45000);
 
 describe('1. Hazard Readings API (/api/hazard-readings)', () => {
@@ -193,6 +181,64 @@ describe('3. AI Anomaly Alerts API (/api/ai-alerts)', () => {
     expect(res.body.event.status).toBe('pending_approval');
     expect(res.body.event.translations.hi.title).toContain('[टेस्ट चेतावनी]');
   });
+
+  it('POST /ingest - deduplicates pending alerts for same district and hazardType', async () => {
+    const first = await request(app)
+      .post('/api/ai-alerts/ingest')
+      .send({
+        state: 'Delhi',
+        district: 'Delhi',
+        hazardType: 'Flood / Flash Flooding',
+        score: 0.72,
+        recommendedSeverity: 'Warning',
+        explanation: 'Initial flood warning.',
+      });
+    expect(first.status).toBe(201);
+    expect(first.body.alert.hazardType).toBe('FlashFlood');
+
+    const second = await request(app)
+      .post('/api/ai-alerts/ingest')
+      .send({
+        state: 'Delhi',
+        district: 'Delhi',
+        hazardType: 'FlashFlood',
+        score: 0.89,
+        recommendedSeverity: 'Emergency',
+        explanation: 'Escalated flood warning.',
+      });
+    expect(second.status).toBe(200);
+    expect(second.body.deduplicated).toBe(true);
+    expect(second.body.alert._id).toBe(first.body.alert._id);
+    expect(second.body.alert.score).toBe(0.89);
+  });
+
+  it('PATCH /:id/status - Telegram HITL approval creates active broadcast DisasterEvent', async () => {
+    const ingest = await request(app)
+      .post('/api/ai-alerts/ingest')
+      .send({
+        state: 'Haryana',
+        district: 'Gurugram',
+        hazardType: 'Severe Storm / High Winds',
+        score: 0.84,
+        recommendedSeverity: 'Warning',
+        explanation: 'Severe squall predicted at 78 km/h.',
+      });
+    expect(ingest.status).toBe(201);
+    const alertId = ingest.body.alert._id;
+
+    const approve = await request(app)
+      .patch(`/api/ai-alerts/${alertId}/status`)
+      .send({
+        status: 'APPROVED',
+        reviewedBy: 'Telegram: Admin (@sdma_admin)',
+        reviewNotes: 'Approved via Telegram Bot',
+      });
+    expect(approve.status).toBe(200);
+    expect(approve.body.success).toBe(true);
+    expect(approve.body.event.status).toBe('active');
+    expect(approve.body.event.type).toBe('Storm');
+    expect(approve.body.event.broadcastToAll).toBe(true);
+  });
 });
 
 describe('4. SDMA Approval Lifecycle (/api/events)', () => {
@@ -236,6 +282,16 @@ describe('4. SDMA Approval Lifecycle (/api/events)', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.event.status).toBe('published');
+  });
+
+  it('PATCH /api/events/:id/retract - retracts published event', async () => {
+    const res = await request(app)
+      .patch(`/api/events/${eventId}/retract`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ correctionMessage: 'Storm dissipated', action: 'retract' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.event.status).toBe('retracted');
   });
 });
 

@@ -74,7 +74,7 @@ const userSchema = new mongoose.Schema(
     // Minimum severity the user wants to be alerted about
     alertThreshold: {
       type: String,
-      enum: ['Low', 'Medium', 'High', 'Critical'],
+      enum: ['Low', 'Medium', 'High', 'Critical', 'Advisory', 'Watch', 'Warning', 'Emergency'],
       default: 'Low', // receive all alerts by default
     },
   },

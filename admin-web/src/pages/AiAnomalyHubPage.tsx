@@ -4,7 +4,7 @@ import {
   CloudRain, Eye, Info, LoaderCircle, MapPin, OctagonAlert, RefreshCw,
   ShieldCheck, Thermometer, TriangleAlert, Waves, XCircle, Zap,
 } from 'lucide-react';
-import { getAiAlerts, promoteAiAlert, dismissAiAlert, getDistrictSummaries } from '../api/services';
+import { getAiAlerts, promoteAiAlert, dismissAiAlert, getDistrictSummaries, triggerAiScan } from '../api/services';
 import type { AiAlert, DistrictSummary, Severity } from '../types';
 import './AiAnomalyHubPage.css';
 
@@ -14,10 +14,17 @@ const riskRank: Record<RiskLevel, number> = { normal: 0, watch: 1, warning: 2, c
 
 function riskFromSeverity(severity?: Severity): RiskLevel {
   switch (severity) {
-    case 'Critical': return 'critical';
-    case 'High': return 'warning';
-    case 'Medium': return 'watch';
-    default: return 'normal';
+    case 'Critical':
+    case 'Emergency':
+      return 'critical';
+    case 'High':
+    case 'Warning':
+      return 'warning';
+    case 'Medium':
+    case 'Watch':
+      return 'watch';
+    default:
+      return 'normal';
   }
 }
 
@@ -63,15 +70,19 @@ export default function AiAnomalyHubPage() {
   const [selectedAlert, setSelectedAlert] = useState<AiAlert | null>(null);
   const [promoteModalOpen, setPromoteModalOpen] = useState(false);
   const [targetStatus, setTargetStatus] = useState<'pending_approval' | 'published'>('pending_approval');
+  const [broadcastToAll, setBroadcastToAll] = useState(true);
   const [hindiTitle, setHindiTitle] = useState('');
   const [customTitle, setCustomTitle] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const fetchData = async () => {
+  const fetchData = async (runLiveScan = false) => {
     setLoading(true);
     setErrorMsg('');
     try {
+      if (runLiveScan) {
+        await triggerAiScan().catch(() => {});
+      }
       const [alertsRes, summariesRes] = await Promise.all([
         getAiAlerts({ status: 'pending_review' }),
         getDistrictSummaries(),
@@ -138,7 +149,7 @@ export default function AiAnomalyHubPage() {
     if (!selectedAlert) return;
     setActionLoading(selectedAlert._id);
     try {
-      await promoteAiAlert(selectedAlert._id, { targetStatus, customTitle, hindiTitle });
+      await promoteAiAlert(selectedAlert._id, { targetStatus, customTitle, hindiTitle, broadcastToAll });
       setSuccessMsg(`AI proposal promoted to ${targetStatus === 'published' ? 'Published Event' : 'SDMA Approval Queue'}.`);
       setPromoteModalOpen(false);
       void fetchData();
@@ -178,9 +189,9 @@ export default function AiAnomalyHubPage() {
             {pipelineOnline ? 'PIPELINE ONLINE' : loading ? 'CONNECTING' : 'PIPELINE UNAVAILABLE'}
           </div>
           <span className="ai-last-scan">Latest observation: {latestObservation ? latestObservation.toLocaleString() : 'Unavailable'}</span>
-          <button className="btn btn-secondary btn-sm ai-refresh-button" onClick={fetchData} disabled={loading}>
+          <button className="btn btn-secondary btn-sm ai-refresh-button" onClick={() => void fetchData(true)} disabled={loading}>
             {loading ? <LoaderCircle size={15} className="ai-spin" /> : <RefreshCw size={15} />}
-            {loading ? 'Refreshing...' : 'Refresh Pipeline'}
+            {loading ? 'Scanning...' : 'Run Live Scan'}
           </button>
         </div>
       </header>
@@ -201,7 +212,7 @@ export default function AiAnomalyHubPage() {
               {errorMsg !== 'Unable to retrieve current anomaly intelligence.' && <small>{errorMsg}</small>}
             </div>
             <div className="ai-error-actions">
-              <button className="btn btn-secondary btn-sm" onClick={fetchData} disabled={loading}>Retry</button>
+              <button className="btn btn-secondary btn-sm" onClick={() => void fetchData()} disabled={loading}>Retry</button>
               {(summaries.length > 0 || alerts.length > 0) && <button className="btn btn-secondary btn-sm" onClick={() => document.getElementById('regional-telemetry')?.scrollIntoView({ behavior: 'smooth' })}>View Last Available Telemetry</button>}
             </div>
           </section>
@@ -316,6 +327,7 @@ export default function AiAnomalyHubPage() {
             <div className="form-group"><label className="form-label" htmlFor="ai-alert-title">Alert Title (English)</label><input id="ai-alert-title" type="text" className="form-input" value={customTitle} onChange={(event) => setCustomTitle(event.target.value)} /></div>
             <div className="form-group"><label className="form-label" htmlFor="ai-alert-title-hi">Alert Title (Hindi / हिंदी)</label><input id="ai-alert-title-hi" type="text" className="form-input" value={hindiTitle} onChange={(event) => setHindiTitle(event.target.value)} /></div>
             <div className="form-group"><label className="form-label" htmlFor="ai-target-status">Target Workflow Stage</label><select id="ai-target-status" className="form-select" value={targetStatus} onChange={(event) => setTargetStatus(event.target.value as 'pending_approval' | 'published')}><option value="pending_approval">Submit for SDMA Operator Review (Pending Approval)</option><option value="published">Direct Publish &amp; Dispatch to Citizens (High Urgency)</option></select><span className="form-hint">{targetStatus === 'published' ? 'Direct publish dispatches alerts to citizens in the zone.' : 'The event will enter the SDMA approval queue for verification.'}</span></div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, marginTop: 8, cursor: 'pointer' }}><input type="checkbox" checked={broadcastToAll} onChange={(e) => setBroadcastToAll(e.target.checked)} /><span>Broadcast alert push to every registered device</span></label>
           </div>
           <div className="modal-footer"><button className="btn btn-secondary" onClick={() => setPromoteModalOpen(false)}>Cancel</button><button className="btn btn-primary" onClick={handleConfirmPromote} disabled={actionLoading !== null}>{actionLoading ? 'Processing...' : 'Promote Alert'}</button></div>
         </section>

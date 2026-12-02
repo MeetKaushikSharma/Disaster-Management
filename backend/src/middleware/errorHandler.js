@@ -25,6 +25,14 @@ const errorHandler = (err, req, res, next) => {
     return res.status(400).json({ success: false, message: `Invalid ID format: ${err.value}` });
   }
 
+  // MongoDB 2dsphere / Geo coordinate key error
+  if (err.message && (err.message.includes("Can't extract geo keys") || err.code === 16755)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid geographical coordinates: Longitude must be between -180 and 180, and Latitude between -90 and 90.',
+    });
+  }
+
   // Default
   const status = err.statusCode || 500;
   res.status(status).json({

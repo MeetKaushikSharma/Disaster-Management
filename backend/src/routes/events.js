@@ -11,6 +11,8 @@
  */
 
 const express = require('express');
+const mongoose = require('mongoose');
+const axios = require('axios');
 const { body, query, param } = require('express-validator');
 
 const DisasterEvent = require('../models/DisasterEvent');
@@ -19,6 +21,7 @@ const validate = require('../middleware/validate');
 const alertService = require('../services/alertService');
 
 const router = express.Router();
+const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000';
 
 // ── Shared validators ─────────────────────────────────────────────────────────
 const eventBodyValidators = [
@@ -26,7 +29,7 @@ const eventBodyValidators = [
   body('type')
     .notEmpty()
     .isIn(DisasterEvent.DISASTER_TYPES || [
-      'Flood','FlashFlood','HeavyRainfall','UrbanWaterlogging','Earthquake',
+      'Flood','FlashFlood','HeavyRainfall','UrbanWaterlogging','Storm','Earthquake',
       'Cyclone','Landslide','Fire','Tsunami','Drought','Heatwave','Coldwave','ChemicalSpill','Other',
     ])
     .withMessage('Invalid disaster type'),
@@ -39,6 +42,8 @@ const eventBodyValidators = [
     .isIn(['polygon', 'radius'])
     .withMessage('zoneType must be "polygon" or "radius"'),
   body('bufferRadiusKm').optional().isFloat({ min: 0, max: 100 }),
+  body('broadcastToAll').optional().isBoolean(),
+  body('notifyTelegram').optional().isBoolean(),
   body('description').optional().trim().isLength({ max: 2000 }),
   body('expiresAt').optional().isISO8601().withMessage('expiresAt must be an ISO8601 date'),
   body('state').optional().trim(),
@@ -61,6 +66,7 @@ router.post(
       const {
         title, type, severity, description, zoneType,
         polygon, centre, radiusKm, bufferRadiusKm,
+        broadcastToAll = false, notifyTelegram = false,
         safetyGuideId, expiresAt, state, district,
         targetStates, targetDistricts,
         translations, status = 'active', capIdentifier,
@@ -73,12 +79,24 @@ router.post(
         ? targetDistricts
         : (district ? [district] : ['Varanasi']);
 
+      const cleanSafetyGuideId =
+        safetyGuideId && mongoose.isValidObjectId(safetyGuideId)
+          ? safetyGuideId
+          : undefined;
+
+      const cleanExpiresAt =
+        expiresAt && !isNaN(new Date(expiresAt).getTime())
+          ? new Date(expiresAt)
+          : undefined;
+
       const event = await DisasterEvent.create({
         title, type, severity, description, zoneType,
         polygon, centre, radiusKm,
         bufferRadiusKm: bufferRadiusKm ?? Number(process.env.DEFAULT_BUFFER_RADIUS_KM ?? 5),
-        safetyGuideId,
-        expiresAt,
+        broadcastToAll: Boolean(broadcastToAll),
+        source: 'admin',
+        safetyGuideId: cleanSafetyGuideId,
+        expiresAt: cleanExpiresAt,
         targetStates: resolvedStates,
         targetDistricts: resolvedDistricts,
         state: resolvedStates[0],
@@ -97,18 +115,35 @@ router.post(
       });
 
       // ── Auto-dispatch alerts ONLY if published/active ─────────────────────────
+      let dispatchResult = null;
       if (status === 'active' || status === 'published') {
-        alertService.dispatchAlerts(event).then((result) => {
+        dispatchResult = await alertService.dispatchAlerts(event).then((result) => {
           console.log(
             `[Events] Auto-dispatch for "${event.title}": ${result.alertsSent} sent, ` +
             `${result.usersTargeted} targeted, ${result.duplicatesSkipped} deduped`
           );
+          return result;
         }).catch((err) => {
           console.error('[Events] Auto-dispatch failed:', err.message);
+          return null;
         });
+
+        if (notifyTelegram) {
+          axios.post(`${AI_SERVICE_URL}/telegram/notify`, {
+            title: event.title,
+            type: event.type,
+            severity: event.severity,
+            district: event.district,
+            state: event.state,
+            description: event.description,
+            broadcastToAll: event.broadcastToAll,
+          }, { timeout: 4000 }).catch((err) => {
+            console.warn('[Events] Optional Telegram notice skipped:', err.message);
+          });
+        }
       }
 
-      res.status(201).json({ success: true, event });
+      res.status(201).json({ success: true, event, dispatchResult });
     } catch (err) {
       next(err);
     }
@@ -277,7 +312,9 @@ router.put(
   protect,
   [
     param('id').isMongoId().withMessage('Invalid event ID'),
-    body('severity').optional().isIn(['Low', 'Medium', 'High', 'Critical']),
+    body('severity')
+      .optional()
+      .isIn(DisasterEvent.SEVERITY_LEVELS || ['Low', 'Medium', 'High', 'Critical', 'Advisory', 'Watch', 'Warning', 'Emergency']),
     body('description').optional().trim().isLength({ max: 2000 }),
     body('expiresAt').optional().isISO8601(),
     body('bufferRadiusKm').optional().isFloat({ min: 0, max: 100 }),
@@ -339,7 +376,7 @@ router.patch(
       const event = await DisasterEvent.findById(req.params.id);
       if (!event) return res.status(404).json({ success: false, message: 'Event not found' });
 
-      if (event.status !== 'active') {
+      if (event.status !== 'active' && event.status !== 'published') {
         return res.status(409).json({
           success: false,
           message: `Cannot retract an event with status "${event.status}"`,
@@ -398,10 +435,10 @@ router.post(
       const event = await DisasterEvent.findById(req.params.id);
       if (!event) return res.status(404).json({ success: false, message: 'Event not found' });
 
-      if (event.status !== 'active') {
+      if (event.status !== 'active' && event.status !== 'published') {
         return res.status(409).json({
           success: false,
-          message: 'Can only trigger alerts for active events',
+          message: 'Can only trigger alerts for active or published events',
         });
       }
 

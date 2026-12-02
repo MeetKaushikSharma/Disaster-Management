@@ -94,12 +94,13 @@ class ApiService {
     }
   }
 
-  // Fetch active disaster events
-  Future<List<DisasterAlert>> getActiveDisasterEvents() async {
+  // Fetch active disaster events; returns null on network error so callers can
+  // distinguish an offline failure from an authoritative empty list [].
+  Future<List<DisasterAlert>?> fetchActiveDisasterEventsOrNull() async {
     try {
       final baseUrl = await _getBaseUrl();
       final res = await http.get(
-        Uri.parse('$baseUrl/api/events/public?limit=10'),
+        Uri.parse('$baseUrl/api/events/public?limit=20'),
       ).timeout(const Duration(seconds: 6));
 
       if (res.statusCode == 200) {
@@ -110,7 +111,12 @@ class ApiService {
     } catch (e) {
       debugPrint('Fetch active events error: $e');
     }
-    return [];
+    return null;
+  }
+
+  // Fetch active disaster events (convenience wrapper)
+  Future<List<DisasterAlert>> getActiveDisasterEvents() async {
+    return (await fetchActiveDisasterEventsOrNull()) ?? [];
   }
 
   // Fetch Safety Guides (with automatic offline caching)

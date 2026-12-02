@@ -86,6 +86,21 @@ def _push_telemetry_batch(readings: List[Dict[str, Any]]) -> bool:
     )
 
 
+def _normalize_hazard_type(raw_hazard: Optional[str]) -> str:
+    if not raw_hazard:
+        return "Flood"
+    lower = raw_hazard.lower()
+    if "flash" in lower:
+        return "FlashFlood"
+    if "flood" in lower or "river" in lower or "inundation" in lower:
+        return "Flood"
+    if "heat" in lower:
+        return "Heatwave"
+    if "storm" in lower or "wind" in lower or "squall" in lower:
+        return "Storm"
+    return raw_hazard
+
+
 def build_history_from_open_meteo(
     telemetry: Dict[str, Any],
     district: str,
@@ -93,11 +108,16 @@ def build_history_from_open_meteo(
     station: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     """
-    Builds a history sequence from Open-Meteo 7-day daily arrays.
+    Builds a history sequence from Open-Meteo historical + forecast daily arrays.
     Used as input to the XGBoost + LSTM ensemble.
     """
     discharge_scale = station.get("discharge_scale", 10.0)
-    return fe.open_meteo_telemetry_to_readings(telemetry, discharge_scale=discharge_scale)
+    base_river = station.get("normal_river_level", 200.0)
+    return fe.open_meteo_telemetry_to_readings(
+        telemetry,
+        discharge_scale=discharge_scale,
+        base_river_level=base_river,
+    )
 
 
 def run_pipeline(
@@ -152,13 +172,15 @@ def run_pipeline(
     for district, station in districts_to_scan.items():
         logger.info(f"\n── Processing: {district} ──")
 
-        # ── Step 1: Fetch Open-Meteo free data ────────────────────────────────
+        # ── Step 1: Fetch Open-Meteo free data (past 7d + forecast 7d = 14 steps) ──
         om_telemetry = open_meteo.get_district_telemetry(
             district=district,
             lat=station["lat"],
             lon=station["lng"],
             rain_threshold_mm=station.get("rain_threshold_mm", 64.5),
             discharge_threshold_m3s=station.get("discharge_threshold_m3s", 150.0),
+            forecast_days=7,
+            past_days=7,
         )
 
         if simulate_surge and (district.lower() == simulate_surge.lower() or simulate_surge.lower() == "all"):
@@ -167,8 +189,11 @@ def run_pipeline(
             om_telemetry["discharge_ratio"] = 1.0
             om_telemetry["rain_ratio"] = 1.0
             om_telemetry["flood_risk_index"] = 0.98
-            om_telemetry["daily_precip_mm"] = [35.0, 75.0, 165.0, 140.0, 80.0, 45.0, 20.0]
-            om_telemetry["daily_discharge"] = [om_telemetry["river_discharge_m3s"] * f for f in [0.4, 0.7, 1.2, 1.5, 1.1, 0.8, 0.5]]
+            om_telemetry["daily_precip_mm"] = [5.0, 8.0, 10.0, 12.0, 15.0, 25.0, 30.0, 35.0, 75.0, 165.0, 140.0, 80.0, 45.0, 20.0]
+            om_telemetry["daily_discharge_m3s"] = [
+                om_telemetry["river_discharge_m3s"] * f
+                for f in [0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.7, 1.2, 1.5, 1.1, 0.8, 0.5]
+            ]
             om_telemetry["imd_warning"] = "Extremely Heavy Rainfall — Red Alert"
             logger.info(f"  [SIMULATED SURGE] Applied critical flood parameters to {district}")
 
@@ -228,6 +253,19 @@ def run_pipeline(
         composite_score = risk_scores.get("composite", 0.0)
         severity = prediction.get("predictedSeverity", "Advisory")
         dominant_hazard = prediction.get("dominantHazard", "Unknown")
+
+        # Fuse official Open-Meteo / GloFAS Flood Risk Index (FRI) if higher than ML composite
+        fri = float(om_telemetry.get("flood_risk_index", 0.0))
+        if fri >= 0.50 and fri > composite_score:
+            composite_score = round(min(1.0, fri), 4)
+            risk_scores["flood"] = max(risk_scores.get("flood", 0.0), round(om_telemetry.get("rain_ratio", fri), 2))
+            risk_scores["riverBreach"] = max(risk_scores.get("riverBreach", 0.0), round(om_telemetry.get("discharge_ratio", fri), 2))
+            risk_scores["composite"] = composite_score
+            dominant_hazard = "FlashFlood" if om_telemetry.get("rainfall_mm", 0.0) >= 115.6 else "Flood"
+            if composite_score >= EXTREME_THRESHOLD:
+                severity = "Emergency"
+            elif composite_score >= RISK_ALERT_THRESHOLD:
+                severity = "Warning"
 
         logger.info(
             f"  ML Prediction → Composite={composite_score:.3f} "
@@ -317,10 +355,25 @@ def run_pipeline(
                 "Advisory": "Past",
             }
 
+            canonical_hazard = _normalize_hazard_type(dominant_hazard)
+            preds_map = prediction.get("predictions", {})
+            anomaly_features_list = [
+                {
+                    "indicator": ind,
+                    "currentValue": float(val_obj.get("current", val_obj.get("value", 0.0))),
+                    "baselineMean": float(val_obj.get("value", 0.0)),
+                    "baselineStd": 0.0,
+                    "deviationScore": 0.0,
+                    "unit": "mm" if "rain" in ind else ("°C" if "temp" in ind else ("km/h" if "wind" in ind else "m")),
+                }
+                for ind, val_obj in preds_map.items()
+                if isinstance(val_obj, dict)
+            ]
+
             alert_payload = {
                 "state": state,
                 "district": district,
-                "hazardType": dominant_hazard,
+                "hazardType": canonical_hazard,
                 "score": round(composite_score, 4),
                 "threshold": RISK_ALERT_THRESHOLD,
                 "recommendedSeverity": severity,
@@ -347,7 +400,8 @@ def run_pipeline(
                     "imd_threshold_mm": om_telemetry["rain_threshold_mm"],
                     "data_source": "Open-Meteo (GloFAS v4 + ECMWF IFS)",
                 },
-                "anomalyFeatures": prediction.get("predictions", {}),
+                "predictionDetails": preds_map,
+                "anomalyFeatures": anomaly_features_list,
                 "riskScores": risk_scores,
                 "capUrgency": urgency_map.get(severity, "Future"),
                 "capSeverity": severity,

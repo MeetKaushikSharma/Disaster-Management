@@ -52,9 +52,11 @@ class AlarmDialog extends StatelessWidget {
                           color: Colors.white,
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: const Text(
-                          'TEST MODE',
-                          style: TextStyle(
+                        child: Text(
+                          alert.id.startsWith('sim_test_')
+                              ? 'TEST MODE'
+                              : 'LIVE · ${alert.severity.toUpperCase()}',
+                          style: const TextStyle(
                             color: Colors.black,
                             fontSize: 12,
                             fontWeight: FontWeight.w800,

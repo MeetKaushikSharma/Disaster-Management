@@ -1,11 +1,12 @@
 // ── Shared type definitions ───────────────────────────────────────────────────
 
 export type Severity =
-  | 'Low' | 'Medium' | 'High' | 'Critical';
+  | 'Low' | 'Medium' | 'High' | 'Critical'
+  | 'Advisory' | 'Watch' | 'Warning' | 'Emergency';
 
 export type DisasterType =
   | 'Flood' | 'FlashFlood' | 'HeavyRainfall' | 'UrbanWaterlogging'
-  | 'Earthquake' | 'Cyclone' | 'Landslide'
+  | 'Storm' | 'Earthquake' | 'Cyclone' | 'Landslide'
   | 'Fire' | 'Tsunami' | 'Drought' | 'Heatwave' | 'Coldwave'
   | 'ChemicalSpill' | 'Other';
 
@@ -70,6 +71,7 @@ export interface DisasterEvent {
   centre?: GeoPoint;
   radiusKm?: number;
   bufferRadiusKm: number;
+  broadcastToAll?: boolean;
   safetyGuideId?: string | SafetyGuide;
   status: EventStatus;
   approvalWorkflow?: ApprovalWorkflow;

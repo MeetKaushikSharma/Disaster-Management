@@ -39,6 +39,9 @@ class NotificationService {
   /// Set this from the alert screen to force a refresh.
   VoidCallback? onAlertReceived;
 
+  /// Callback invoked when an urgent foreground push arrives (Critical/Emergency/High/Warning).
+  ValueChanged<Map<String, dynamic>>? onUrgentAlertPush;
+
   // ── Notification channels (Android) ────────────────────────────────────────
   static const _criticalChannel = AndroidNotificationChannel(
     'disaster_critical_v2',
@@ -147,10 +150,21 @@ class NotificationService {
     // Get FCM token and send to backend
     await _registerFcmToken();
 
+    // Subscribe every device to global broadcast topic so every device gets alerts
+    try {
+      await messaging.subscribeToTopic('all_devices');
+      debugPrint('[NotificationService] Subscribed to all_devices topic');
+    } catch (e) {
+      debugPrint('[NotificationService] Topic subscription notice: $e');
+    }
+
     // Listen for token refreshes
-    messaging.onTokenRefresh.listen((newToken) {
+    messaging.onTokenRefresh.listen((newToken) async {
       debugPrint('[NotificationService] FCM token refreshed');
-      _sendTokenToBackend(newToken);
+      await _sendTokenToBackend(newToken);
+      try {
+        await messaging.subscribeToTopic('all_devices');
+      } catch (_) {}
     });
 
     _initialised = true;
@@ -209,24 +223,24 @@ class NotificationService {
     if (notification == null) return;
 
     final data = message.data;
-    final severity = data['severity'] ?? 'High';
+    final severity = (data['severity'] ?? 'High').toString();
+    final sevLower = severity.toLowerCase();
+    final isCritical = sevLower == 'critical' || sevLower == 'emergency';
+    final isHighOrWarning = sevLower == 'high' || sevLower == 'warning';
+    final isMediumOrWatch = sevLower == 'medium' || sevLower == 'watch';
     final isRetraction = data['isRetraction'] == 'true';
 
     // Show local notification (only on non-web platforms)
     if (!kIsWeb) {
-      String channelId;
-      switch (severity) {
-        case 'Critical':
-          channelId = 'disaster_critical_v2';
-          break;
-        case 'High':
-          channelId = 'disaster_high_v2';
-          break;
-        case 'Medium':
-          channelId = 'disaster_medium_v2';
-          break;
-        default:
-          channelId = 'disaster_low_v2';
+      final String channelId;
+      if (isCritical) {
+        channelId = 'disaster_critical_v2';
+      } else if (isHighOrWarning) {
+        channelId = 'disaster_high_v2';
+      } else if (isMediumOrWatch) {
+        channelId = 'disaster_medium_v2';
+      } else {
+        channelId = 'disaster_low_v2';
       }
 
       _localNotifications.show(
@@ -237,9 +251,9 @@ class NotificationService {
           android: AndroidNotificationDetails(
             channelId,
             channelId.replaceAll('_', ' ').toUpperCase(),
-            importance: severity == 'Critical' ? Importance.max : Importance.high,
+            importance: isCritical ? Importance.max : Importance.high,
             priority: Priority.high,
-            fullScreenIntent: severity == 'Critical',
+            fullScreenIntent: isCritical,
             playSound: true,
           ),
         ),
@@ -247,9 +261,10 @@ class NotificationService {
       );
     }
 
-    // Play emergency buzzer for Critical/High severity
-    if (!isRetraction && (severity == 'Critical' || severity == 'High')) {
+    // Play emergency buzzer and surface urgent alarm modal for high-severity alerts
+    if (!isRetraction && (isCritical || isHighOrWarning)) {
       AudioService().playEmergencyBuzzer();
+      onUrgentAlertPush?.call(Map<String, dynamic>.from(data));
     }
 
     // Notify the alert screen to refresh
