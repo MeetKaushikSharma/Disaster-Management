@@ -100,5 +100,10 @@ describe('alertService.dispatchAlerts', () => {
     expect(broadcastResult.topicBroadcastSent).toBe(true);
     expect(mockSend).toHaveBeenCalledWith(expect.objectContaining({ topic: 'all_devices' }));
     expect(broadcastResult.alertsSent).toBe(3); // 2 tokens + 1 topic broadcast
+
+    // Force re-trigger should bypass deduplication and re-send to all targeted users
+    const retriggerResult = await alertService.dispatchAlerts(broadcastEvent, { force: true });
+    expect(retriggerResult.duplicatesSkipped).toBe(0);
+    expect(retriggerResult.alertsSent).toBe(3);
   });
 });

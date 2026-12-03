@@ -74,33 +74,49 @@ Write-Host "  [OK] Node.js ($nodeVer) detected" -ForegroundColor Green
 Write-Host "  [OK] Python ($pyVer) detected" -ForegroundColor Green
 Write-Host "  [OK] npm ($npmVer) detected" -ForegroundColor Green
 
+# -- Check Free Memory to avoid OOM crashes on Windows --------------------------
+$freeVirtualMB = 0
+try {
+    $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($osInfo) {
+        $freeRamMB = [math]::Round($osInfo.FreePhysicalMemory / 1024)
+        $freeVirtualMB = [math]::Round($osInfo.FreeVirtualMemory / 1024)
+        Write-Host "  [MEM] Free RAM: ${freeRamMB} MB | Free Virtual Memory: ${freeVirtualMB} MB" -ForegroundColor DarkGray
+    }
+} catch {}
+
 # Clear any conflicting previous processes on target ports
 Stop-DisasterServices
 
 # -- 1. Cloud Backend API (Node.js/Express) -> Port 5000 ---------------------
 Write-Host "[1/4] Launching Cloud Backend API (Port 5000)..." -ForegroundColor Cyan
-$backendCmd = "`$host.UI.RawUI.WindowTitle = 'Disaster Backend API (:5000)'; Set-Location '$rootDir\backend'; Write-Host 'CLOUD BACKEND REST API (:5000)' -ForegroundColor Cyan; npm run dev"
+$backendCmd = "`$host.UI.RawUI.WindowTitle = 'Disaster Backend API (:5000)'; `$env:NODE_OPTIONS='--max-old-space-size=512'; Set-Location '$rootDir\backend'; Write-Host 'CLOUD BACKEND REST API (:5000)' -ForegroundColor Cyan; node src/server.js"
 Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd
-Start-Sleep -Seconds 2
+Start-Sleep -Seconds 3
 
 # -- 2. AI Early Warning Microservice (Python/FastAPI) -> Port 8000 ----------
 Write-Host "[2/4] Launching AI Prediction Microservice (Port 8000)..." -ForegroundColor Yellow
-$aiCmd = "`$host.UI.RawUI.WindowTitle = 'AI Prediction Microservice (:8000)'; Set-Location '$rootDir\ai-service'; Write-Host 'AI EARLY WARNING MICROSERVICE (:8000)' -ForegroundColor Yellow; python main.py"
+$aiCmd = "`$host.UI.RawUI.WindowTitle = 'AI Prediction Microservice (:8000)'; `$env:OMP_NUM_THREADS='1'; `$env:MKL_NUM_THREADS='1'; `$env:OPENBLAS_NUM_THREADS='1'; `$env:AI_RELOAD='false'; Set-Location '$rootDir\ai-service'; Write-Host 'AI EARLY WARNING MICROSERVICE (:8000)' -ForegroundColor Yellow; python main.py"
 Start-Process powershell -ArgumentList "-NoExit", "-Command", $aiCmd
-Start-Sleep -Seconds 2
+Start-Sleep -Seconds 4
 
 # -- 3. Admin Web & Windy Radar Portal (React/Vite) -> Port 5173 -------------
 Write-Host "[3/4] Launching Admin Web Portal (Port 5173)..." -ForegroundColor Green
-$webCmd = "`$host.UI.RawUI.WindowTitle = 'Admin Web & Windy Radar Portal (:5173)'; Set-Location '$rootDir\admin-web'; Write-Host 'ADMIN WEB & WINDY RADAR HEATMAP (:5173)' -ForegroundColor Green; npm run dev"
+$webCmd = "`$host.UI.RawUI.WindowTitle = 'Admin Web & Windy Radar Portal (:5173)'; `$env:NODE_OPTIONS='--max-old-space-size=512'; Set-Location '$rootDir\admin-web'; Write-Host 'ADMIN WEB & WINDY RADAR HEATMAP (:5173)' -ForegroundColor Green; npm run dev"
 Start-Process powershell -ArgumentList "-NoExit", "-Command", $webCmd
-Start-Sleep -Seconds 2
+Start-Sleep -Seconds 3
 
 # -- 4. Streamlit GIS Dashboard (Python/Streamlit) -> Port 8501 --------------
 if (-not $NoDashboard) {
-    Write-Host "[4/4] Launching Streamlit GIS Portal (Port 8501)..." -ForegroundColor Magenta
-    $dashCmd = "`$host.UI.RawUI.WindowTitle = 'Streamlit GIS Portal (:8501)'; Set-Location '$rootDir\dashboard'; Write-Host 'STREAMLIT GIS & HYDROGRAPH PORTAL (:8501)' -ForegroundColor Magenta; python -m streamlit run app.py --server.port 8501 --server.headless true"
-    Start-Process powershell -ArgumentList "-NoExit", "-Command", $dashCmd
-    Start-Sleep -Seconds 1
+    if ($freeVirtualMB -gt 0 -and $freeVirtualMB -lt 3500) {
+        Write-Host "[4/4] Skipping Streamlit GIS Portal due to low free virtual memory (${freeVirtualMB} MB) to prevent OOM." -ForegroundColor Yellow
+        Write-Host "      Run 'npm run dashboard' manually if needed." -ForegroundColor DarkGray
+    } else {
+        Write-Host "[4/4] Launching Streamlit GIS Portal (Port 8501)..." -ForegroundColor Magenta
+        $dashCmd = "`$host.UI.RawUI.WindowTitle = 'Streamlit GIS Portal (:8501)'; `$env:OMP_NUM_THREADS='1'; `$env:MKL_NUM_THREADS='1'; Set-Location '$rootDir\dashboard'; Write-Host 'STREAMLIT GIS & HYDROGRAPH PORTAL (:8501)' -ForegroundColor Magenta; python -m streamlit run app.py --server.port 8501 --server.headless true"
+        Start-Process powershell -ArgumentList "-NoExit", "-Command", $dashCmd
+        Start-Sleep -Seconds 2
+    }
 }
 
 # -- 5. Optional: Telegram HITL Governance Bot --------------------------------

@@ -15,8 +15,12 @@ class AudioService {
   double get volume => _volume;
 
   Future<void> init() async {
-    await _player.setReleaseMode(ReleaseMode.loop);
-    await _player.setVolume(_volume); // Default emergency siren volume
+    try {
+      await _player.setReleaseMode(ReleaseMode.loop).timeout(const Duration(seconds: 3));
+      await _player.setVolume(_volume).timeout(const Duration(seconds: 3));
+    } catch (e) {
+      debugPrint('[AudioService] init notice: $e');
+    }
   }
 
   Future<void> setVolume(double value) async {

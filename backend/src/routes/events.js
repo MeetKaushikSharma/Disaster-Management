@@ -442,8 +442,8 @@ router.post(
         });
       }
 
-      // Fire-and-forget — alert service handles FCM and logging
-      const result = await alertService.dispatchAlerts(event);
+      // Force dispatch on manual re-trigger so previously alerted devices still receive it
+      const result = await alertService.dispatchAlerts(event, { force: true });
 
       res.json({
         success: true,
@@ -528,6 +528,16 @@ router.post(
       }).catch((err) => {
         console.error('[SDMA Approval] Dispatch failed:', err.message);
       });
+
+      axios.post(`${AI_SERVICE_URL}/telegram/notify`, {
+        title: event.title,
+        type: event.type,
+        severity: event.severity,
+        district: event.district,
+        state: event.state,
+        description: event.description,
+        broadcastToAll: event.broadcastToAll,
+      }, { timeout: 4000 }).catch(() => {});
 
       res.json({
         success: true,

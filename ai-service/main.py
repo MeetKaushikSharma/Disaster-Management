@@ -8,6 +8,12 @@ storm hazard categories, and proposes actionable alerts to the Cloud Backend.
 """
 
 import os
+# Limit native BLAS/OpenMP thread arenas before importing NumPy/PyTorch/XGBoost
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import html
 import asyncio
 from datetime import datetime, timezone
@@ -37,6 +43,7 @@ from models.prediction_engine import PredictionEngine
 BACKEND_API_URL = os.getenv("BACKEND_API_URL", "http://localhost:5000/api")
 SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "300"))
 ANOMALY_THRESHOLD = float(os.getenv("ANOMALY_THRESHOLD", "0.55"))
+RISK_ALERT_THRESHOLD = float(os.getenv("RISK_ALERT_THRESHOLD", "0.50"))
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
@@ -58,8 +65,8 @@ cwc_ingestor = CwcIngestor(state="Delhi NCR")
 open_meteo_ingestor = OpenMeteoIngestor()
 windy_ingestor = WindyIngestor()
 feature_engineer = FeatureEngineer()
-anomaly_detector = AnomalyDetector(anomaly_threshold=ANOMALY_THRESHOLD)
-risk_engine = RiskEngine()
+anomaly_detector = AnomalyDetector(anomaly_threshold=min(ANOMALY_THRESHOLD, RISK_ALERT_THRESHOLD))
+risk_engine = RiskEngine(propose_threshold=min(ANOMALY_THRESHOLD, RISK_ALERT_THRESHOLD))
 spatial_interpolator = SpatialInterpolator(p_power=2.0)
 prediction_engine = PredictionEngine()
 
@@ -806,5 +813,6 @@ def get_prediction_grid():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    enable_reload = os.getenv("AI_RELOAD", "false").lower() == "true"
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=enable_reload)
 

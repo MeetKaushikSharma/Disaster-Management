@@ -212,7 +212,7 @@ const sendFcmBatch = async (messages) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // Main export: dispatchAlerts
 // ─────────────────────────────────────────────────────────────────────────────
-const dispatchAlerts = async (event) => {
+const dispatchAlerts = async (event, { force = false } = {}) => {
   const result = {
     usersTargeted: 0,
     alertsSent: 0,
@@ -267,21 +267,23 @@ const dispatchAlerts = async (event) => {
     return result;
   }
 
-  // ── Deduplication: skip users already successfully alerted for this event ───
-  const existingKeys = new Set(
-    (
-      await AlertLog.find({ eventId: event._id, deliveryStatus: 'sent' })
-        .select('deduplicationKey')
-        .lean()
-    ).map((l) => l.deduplicationKey)
-  );
+  // ── Deduplication: skip already-alerted users unless manual re-trigger (force) ─
+  let fresh = targeted;
+  if (!force) {
+    const existingKeys = new Set(
+      (
+        await AlertLog.find({ eventId: event._id, deliveryStatus: 'sent' })
+          .select('deduplicationKey')
+          .lean()
+      ).map((l) => l.deduplicationKey)
+    );
 
-  const fresh = targeted.filter(
-    (u) => !existingKeys.has(`${event._id}:${u._id}`)
-  );
-
-  result.duplicatesSkipped = targeted.length - fresh.length;
-  if (fresh.length === 0) return result;
+    fresh = targeted.filter(
+      (u) => !existingKeys.has(`${event._id}:${u._id}`)
+    );
+    result.duplicatesSkipped = targeted.length - fresh.length;
+    if (fresh.length === 0) return result;
+  }
 
   // ── Build FCM payloads ────────────────────────────────────────────────────
   const messages = fresh.map((u) =>
@@ -293,29 +295,54 @@ const dispatchAlerts = async (event) => {
   result.alertsSent = sent + (result.topicBroadcastSent ? 1 : 0);
   result.failed = failed;
 
-  // ── Persist AlertLog documents only for successful deliveries (or upsert failures) ──
-  const sentDocs = [];
+  // ── Persist AlertLog documents & prune invalid/expired FCM tokens ─────────
+  const staleUserIds = [];
+  const logOps = [];
+
   for (let idx = 0; idx < fresh.length; idx++) {
     const u = fresh[idx];
     const outcome = outcomes[idx] || { success: false };
     if (outcome.success) {
-      sentDocs.push({
-        eventId: event._id,
-        userId: u._id,
-        deduplicationKey: `${event._id}:${u._id}`,
-        deliveryStatus: 'sent',
-        fcmMessageId: outcome.messageId,
-        severityAtSend: event.severity,
-        userLocationAtSend: u.lastKnownLocation?.coordinates || [],
-        payloadSnapshot: messages[idx]?.data,
+      const dedupKey = `${event._id}:${u._id}`;
+      logOps.push({
+        updateOne: {
+          filter: { deduplicationKey: dedupKey },
+          update: {
+            $set: {
+              eventId: event._id,
+              userId: u._id,
+              deduplicationKey: dedupKey,
+              deliveryStatus: 'sent',
+              fcmMessageId: outcome.messageId,
+              severityAtSend: event.severity,
+              userLocationAtSend: u.lastKnownLocation?.coordinates || [],
+              payloadSnapshot: messages[idx]?.data,
+              sentAt: new Date(),
+            },
+          },
+          upsert: true,
+        },
       });
+    } else if (
+      outcome.error &&
+      (outcome.error.includes('registration-token-not-registered') ||
+        outcome.error.includes('invalid-registration-token'))
+    ) {
+      staleUserIds.push(u._id);
     }
   }
 
-  if (sentDocs.length > 0) {
-    await AlertLog.insertMany(sentDocs, { ordered: false }).catch((err) => {
-      if (err.code !== 11000) throw err;
+  if (logOps.length > 0) {
+    await AlertLog.bulkWrite(logOps, { ordered: false }).catch((err) => {
+      console.warn('[AlertService] AlertLog bulkWrite notice:', err.message);
     });
+  }
+
+  if (staleUserIds.length > 0) {
+    await User.updateMany(
+      { _id: { $in: staleUserIds } },
+      { $unset: { fcmToken: '' } }
+    ).catch(() => {});
   }
 
   // Update event stats

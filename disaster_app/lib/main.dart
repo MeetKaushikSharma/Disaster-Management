@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'core/theme/app_theme.dart';
 import 'core/localization/app_localizations.dart';
@@ -14,10 +15,10 @@ import 'core/services/notification_service.dart';
 
 import 'package:flutter/foundation.dart';
 
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+Future<void> _bootstrapPlatformServices() async {
+  // Yield once so the first UI frame commits and clears the native splash screen
+  await Future<void>.delayed(Duration.zero);
 
-  // Initialise Firebase before anything else
   try {
     if (kIsWeb) {
       await Firebase.initializeApp(
@@ -28,15 +29,14 @@ void main() async {
           projectId: 'disaster-prevention-20355',
           storageBucket: 'disaster-prevention-20355.firebasestorage.app',
         ),
-      );
+      ).timeout(const Duration(seconds: 8));
     } else {
-      await Firebase.initializeApp();
+      await Firebase.initializeApp().timeout(const Duration(seconds: 8));
     }
   } catch (e) {
     debugPrint('[Firebase] Initialization notice: $e');
   }
 
-  // Set up background FCM handler (mobile only - not supported on web)
   if (!kIsWeb) {
     try {
       FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
@@ -56,10 +56,25 @@ void main() async {
   } catch (e) {
     debugPrint('[NotificationService] init notice: $e');
   }
+}
 
-  final initialLang = await StorageService.getLanguage();
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  String initialLang = 'en';
+  try {
+    initialLang = await StorageService.getLanguage()
+        .timeout(const Duration(seconds: 2));
+  } catch (e) {
+    debugPrint('[Startup] Language preference fallback: $e');
+  }
+
   final localizations = AppLocalizations(initialLang);
-  await localizations.load();
+  try {
+    await localizations.load().timeout(const Duration(seconds: 2));
+  } catch (e) {
+    debugPrint('[Startup] Localization load notice: $e');
+  }
 
   runApp(
     DisasterApp(
@@ -67,6 +82,8 @@ void main() async {
       initialLocalizations: localizations,
     ),
   );
+
+  unawaited(_bootstrapPlatformServices());
 }
 
 class DisasterApp extends StatefulWidget {

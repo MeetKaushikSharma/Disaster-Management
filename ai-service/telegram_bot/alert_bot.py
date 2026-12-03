@@ -51,8 +51,8 @@ BACKEND_API_URL = os.getenv("BACKEND_API_URL", "http://localhost:5000/api")
 AI_SERVICE_URL = os.getenv("AI_SERVICE_URL", "http://localhost:8000")
 POLL_INTERVAL_SECONDS = int(os.getenv("TELEGRAM_POLL_INTERVAL", "30"))
 
-# Keep track of alert IDs already dispatched to Telegram to avoid duplicate cards
-dispatched_alerts: set = set()
+# Keep track of alert IDs already dispatched -> (score, severity) so escalations still notify
+dispatched_alerts: Dict[str, tuple] = {}
 
 # Flag: set True once bot confirms admin chat is reachable
 admin_chat_verified: bool = False
@@ -155,12 +155,25 @@ async def dispatch_pending_job(context: Any):
             return
 
     alerts = fetch_pending_alerts()
+    sev_rank = {"Advisory": 0, "Low": 0, "Watch": 1, "Medium": 1, "Warning": 2, "High": 2, "Emergency": 3, "Critical": 3}
     for alert in alerts:
         alert_id = str(alert.get("_id") or alert.get("id"))
-        if not alert_id or alert_id in dispatched_alerts:
+        if not alert_id:
             continue
 
-        dispatched_alerts.add(alert_id)
+        cur_score = float(alert.get("score", 0.0) or 0.0)
+        cur_sev = str(alert.get("recommendedSeverity", "Warning"))
+        prev = dispatched_alerts.get(alert_id)
+        if prev is not None:
+            prev_score, prev_sev = prev
+            escalated = (
+                sev_rank.get(cur_sev, 0) > sev_rank.get(prev_sev, 0)
+                or (cur_score - prev_score) >= 0.10
+            )
+            if not escalated:
+                continue
+
+        dispatched_alerts[alert_id] = (cur_score, cur_sev)
 
         text = format_alert_card(alert)
         keyboard = [
@@ -181,7 +194,10 @@ async def dispatch_pending_job(context: Any):
             logger.info(f"Dispatched Telegram card for alert {alert_id} ({alert.get('district')})")
         except Exception as exc:
             # Allow retry on next poll if sending failed
-            dispatched_alerts.discard(alert_id)
+            if prev is None:
+                dispatched_alerts.pop(alert_id, None)
+            else:
+                dispatched_alerts[alert_id] = prev
             logger.error(f"Failed to send Telegram message for alert {alert_id}: {exc}")
 
 

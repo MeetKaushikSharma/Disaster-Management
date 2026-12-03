@@ -5,6 +5,7 @@ Fuses XGBoost nowcasts and LSTM sequential trend predictions with probabilistic
 risk equations to produce 6-hour disaster forecasts across Delhi-NCR.
 """
 
+import os
 import math
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
@@ -151,6 +152,7 @@ class PredictionEngine:
             f"Dominant anticipated risk: {dominant_hazard}."
         )
 
+        alert_threshold = float(os.getenv("RISK_ALERT_THRESHOLD", "0.50"))
         return {
             "district": district,
             "state": station_info.get("state", "Delhi NCR"),
@@ -169,7 +171,7 @@ class PredictionEngine:
             "predictedSeverity": severity,
             "dominantHazard": dominant_hazard,
             "explanation": explanation,
-            "shouldAlert": composite >= 0.60,
+            "shouldAlert": composite >= alert_threshold,
         }
 
     def predict_all_districts(

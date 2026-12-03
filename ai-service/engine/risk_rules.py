@@ -15,8 +15,11 @@ from typing import Dict, Any, List, Optional
 
 
 class RiskEngine:
-    # Minimum score to propose an alert
-    PROPOSE_THRESHOLD = 0.55
+    # Default minimum score to propose an alert
+    PROPOSE_THRESHOLD = 0.50
+
+    def __init__(self, propose_threshold: float = 0.50):
+        self.PROPOSE_THRESHOLD = propose_threshold
 
     # Suggested actions catalogue
     _FLOOD_ACTIONS = [

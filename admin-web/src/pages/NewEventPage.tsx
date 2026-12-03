@@ -29,7 +29,7 @@ export default function NewEventPage() {
   const [zoneType, setZoneType] = useState<ZoneType>('radius');
   const [bufferRadiusKm, setBufferRadiusKm] = useState(5);
   const [broadcastToAll, setBroadcastToAll] = useState(true);
-  const [notifyTelegram, setNotifyTelegram] = useState(false);
+  const [notifyTelegram, setNotifyTelegram] = useState(true);
   const [expiresAt, setExpiresAt] = useState('');
   const [zoneData, setZoneData] = useState<ZoneData | null>(null);
 

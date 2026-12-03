@@ -97,7 +97,11 @@ class _AlertScreenState extends State<AlertScreen> {
     NotificationService().onAlertReceived = () {
       if (mounted) _initData();
     };
-    NotificationService().onUrgentAlertPush = (_) {
+    NotificationService().onUrgentAlertPush = (data) {
+      final eventId = data['eventId']?.toString();
+      if (eventId != null && eventId.isNotEmpty) {
+        _shownAlarmIds.remove(eventId);
+      }
       if (mounted) _initData();
     };
   }
@@ -136,18 +140,50 @@ class _AlertScreenState extends State<AlertScreen> {
   }
 
   Future<void> _initData() async {
-    if (_activeAlerts.isEmpty && mounted) {
-      setState(() => _isLoading = true);
+    // Load cached alert immediately on cold start so UI never blocks behind network/GPS
+    if (_activeAlerts.isEmpty) {
+      final cached = await StorageService.getActiveAlert();
+      if (cached != null && mounted) {
+        setState(() {
+          _activeAlerts = [cached];
+          _isLoading = false;
+        });
+      }
     }
 
-    // 1. Get GPS Location
-    final pos = await LocationService().getCurrentLocation();
-    if (pos != null) {
-      _userLat = pos.latitude;
-      _userLng = pos.longitude;
+    // Run GPS lookup and active events fetch in parallel (GPS timeout capped at 4s)
+    final locationFuture = LocationService()
+        .getCurrentLocation()
+        .timeout(const Duration(seconds: 4), onTimeout: () => null);
+    final eventsFuture = ApiService().fetchActiveDisasterEventsOrNull();
+
+    final events = await eventsFuture;
+    if (events != null) {
+      _activeAlerts = events;
+      await StorageService.saveActiveAlert(
+        _activeAlerts.isNotEmpty ? _activeAlerts.first : null,
+      );
+    } else if (_activeAlerts.isEmpty) {
+      final cached = await StorageService.getActiveAlert();
+      _activeAlerts = cached != null ? [cached] : [];
     }
 
-    // 2. Register / re-register user with backend (idempotent — safe to call repeatedly)
+    if (mounted) {
+      setState(() => _isLoading = false);
+      if (_activeAlerts.isNotEmpty) {
+        _presentAlarmIfNeeded(_activeAlerts.first);
+      }
+    }
+
+    final pos = await locationFuture;
+    if (pos != null && mounted) {
+      setState(() {
+        _userLat = pos.latitude;
+        _userLng = pos.longitude;
+      });
+    }
+
+    // Register / sync device location and FCM token in background
     _userId = await StorageService.getUserId();
     if (_userId == null) {
       final lang = await StorageService.getLanguage();
@@ -167,26 +203,8 @@ class _AlertScreenState extends State<AlertScreen> {
       }
     } else {
       await ApiService().sendLocationHeartbeat(_userId!, _userLng, _userLat);
-      debugPrint('[AlertScreen] Location synced for $_userId');
-    }
-
-    // 3. Fetch Active Disaster Events (authoritative server check clears retracted alerts)
-    final events = await ApiService().fetchActiveDisasterEventsOrNull();
-    if (events != null) {
-      _activeAlerts = events;
-      await StorageService.saveActiveAlert(
-        _activeAlerts.isNotEmpty ? _activeAlerts.first : null,
-      );
-    } else {
-      final cached = await StorageService.getActiveAlert();
-      _activeAlerts = cached != null ? [cached] : [];
-    }
-
-    if (mounted) {
-      setState(() => _isLoading = false);
-      if (_activeAlerts.isNotEmpty) {
-        _presentAlarmIfNeeded(_activeAlerts.first);
-      }
+      await NotificationService().sendPendingToken(_userId!);
+      debugPrint('[AlertScreen] Location & token synced for $_userId');
     }
   }
 
